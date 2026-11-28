@@ -32,12 +32,14 @@
 
 ## 내려받기
 
-1. **[Releases](https://github.com/macboooook/-_-/releases)** 에서 `WiimoteAirMouse.exe` 를 내려받습니다.
+1. **[Releases](https://github.com/macboooook/-_-/releases)** 에 `WiimoteAirMouse.exe` 가 있는지 확인합니다.
 2. 원하는 폴더에 두고 실행하면 끝입니다. (설치 과정 없음, 관리자 권한 불필요)
 3. 가이드 사진을 쓰려면 같은 폴더에 `assets` 폴더를 만들고 사진을 넣습니다 — [가이드 사진 넣기](#가이드-사진-넣기).
 
-> Releases에 빌드가 아직 없으면 **Actions** 탭의 가장 최근 성공한 실행에서 `WiimoteAirMouse-x64` 아티팩트를 받아도 됩니다.
-> 직접 빌드하려면 [빌드하기](#빌드하기) 참고.
+Releases에 아직 빌드가 없다면 두 가지 방법이 있습니다.
+
+- **직접 빌드** — 아래 [빌드하기](#빌드하기) 대로 Visual Studio에서 `build.bat` 한 번.
+- **Actions 빌드 켜기** — 저장소의 [`ci/build.yml`](ci/build.yml) 내용을 GitHub 웹에서 `.github/workflows/build.yml` 파일로 만들면 Actions가 켜집니다. (GitHub 웹 UI → Add file → Create new file → 파일 이름에 `.github/workflows/build.yml`, 내용에 `ci/build.yml` 붙여넣기). 그 뒤로는 `main` 푸시마다 `WiimoteAirMouse-x64` 아티팩트가 생기고, `v*` 태그를 푸시하면 Releases에 exe가 첨부됩니다.
 
 ## 실행 화면
 
@@ -129,7 +131,7 @@ cl /nologo /EHsc /O2 /MT /W3 /DUNICODE /D_UNICODE /Fo:build\ /Fd:build\ ^
    bthprops.lib hid.lib setupapi.lib user32.lib gdi32.lib gdiplus.lib shell32.lib ole32.lib advapi32.lib
 ```
 
-`main` 브랜치에 푸시하면 GitHub Actions(`windows-latest`, MSVC x64)가 자동으로 빌드해 `WiimoteAirMouse-x64` 아티팩트로 올리고, `v*` 태그를 푸시하면 Releases에 첨부합니다.
+CI 정의는 [`ci/build.yml`](ci/build.yml) 에 있습니다. 이 파일을 `.github/workflows/build.yml` 로 옮겨 두면(또는 GitHub 웹에서 같은 경로로 새로 만들면) `main` 푸시마다 `windows-latest` / MSVC x64 로 자동 빌드해 `WiimoteAirMouse-x64` 아티팩트를 올리고, `v*` 태그를 푸시하면 Releases에 exe를 첨부합니다. 빌드 로그에는 PE 확인(서브시스템·필수 import·`/MT` 정적 CRT) 단계가 포함됩니다.
 
 ## 동작 원리 (기술 노트)
 

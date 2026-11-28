@@ -1,0 +1,81 @@
+# 이 파일은 GitHub Actions 워크플로우 원본입니다.
+#
+# 이 저장소에 연결된 GitHub 앱이 'workflows' 권한을 갖고 있지 않아서
+# .github/workflows/build.yml 위치로는 앱이 푸시할 수 없습니다.
+# GitHub 웹에서 새 파일 .github/workflows/build.yml 을 만들고 이 내용을 그대로 붙여넣으면
+# Actions 탭에 'Build WiimoteAirMouse' 워크플로우가 나타나고, main 푸시마다 자동 빌드됩니다.
+
+name: Build WiimoteAirMouse
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: windows-latest / MSVC x64
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile resources
+        shell: cmd
+        run: |
+          if not exist build mkdir build
+          rc /nologo /i res /fo build\app.res res\app.rc
+          if errorlevel 1 exit /b 1
+
+      - name: Build WiimoteAirMouse.exe
+        shell: cmd
+        run: |
+          cl /nologo /EHsc /O2 /MT /W3 /DUNICODE /D_UNICODE /Fo:build\ /Fd:build\ src\main.cpp src\wiimote.cpp /Fe:build\WiimoteAirMouse.exe /link /SUBSYSTEM:WINDOWS build\app.res bthprops.lib hid.lib setupapi.lib user32.lib gdi32.lib gdiplus.lib shell32.lib ole32.lib advapi32.lib
+          if errorlevel 1 exit /b 1
+          if not exist build\WiimoteAirMouse.exe exit /b 1
+          dir build
+
+      - name: Check the binary (PE header + imports)
+        shell: pwsh
+        run: |
+          $f = "build/WiimoteAirMouse.exe"
+          $i = Get-Item $f
+          Write-Host ("size = {0:N0} bytes" -f $i.Length)
+          if ($i.Length -lt 50000) { throw "binary looks too small" }
+          $bytes = [System.IO.File]::ReadAllBytes($f)
+          if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "not a PE file" }
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          foreach ($sym in @("BluetoothAuthenticateDeviceEx", "BluetoothSendAuthenticationResponseEx", "HidD_GetHidGuid", "SendInput")) {
+            if ($text -notmatch [regex]::Escape($sym)) { throw "missing import: $sym" }
+            Write-Host "ok: $sym"
+          }
+          if ($text -notmatch "bthprops") { throw "bluetooth import library missing" }
+          if ($text -match "VCRUNTIME140") { throw "static CRT expected (/MT)" }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WiimoteAirMouse-x64
+          path: build/WiimoteAirMouse.exe
+          if-no-files-found: error
+
+      - name: Attach to release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/WiimoteAirMouse.exe
+            res/app.ico
+          generate_release_notes: true
