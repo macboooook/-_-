@@ -583,17 +583,37 @@ static BOOL CALLBACK AuthCallback(LPVOID pvParam, PBLUETOOTH_AUTHENTICATION_CALL
     return TRUE;
 }
 
-static HANDLE OpenRadio(void)
+// A radio handle plus the enumeration handle that produced it. Both are kept
+// alive while the radio is in use and released together.
+struct Radio {
+    HANDLE                 radio;
+    HBLUETOOTH_RADIO_FIND  find;
+};
+
+static BOOL OpenRadio(Radio* out)
 {
     BLUETOOTH_FIND_RADIO_PARAMS params;
     params.dwSize = sizeof(params);
 
-    HANDLE radio = NULL;
-    HBLUETOOTH_RADIO_FIND find = BluetoothFindFirstRadio(&params, &radio);
-    if (!find) return NULL;
+    out->radio = NULL;
+    out->find  = NULL;
 
-    BluetoothFindRadioClose(find);   // the radio handle itself stays valid
-    return radio;
+    out->find = BluetoothFindFirstRadio(&params, &out->radio);
+    if (!out->find || !out->radio) {
+        if (out->find) BluetoothFindRadioClose(out->find);
+        out->find = NULL;
+        out->radio = NULL;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void CloseRadio(Radio* r)
+{
+    if (r->find)  BluetoothFindRadioClose(r->find);
+    if (r->radio) CloseHandle(r->radio);
+    r->find = NULL;
+    r->radio = NULL;
 }
 
 static BOOL FindWiimote(HANDLE radio, BOOL inquiry, BLUETOOTH_DEVICE_INFO* out)
@@ -634,31 +654,31 @@ static BOOL FindWiimote(HANDLE radio, BOOL inquiry, BLUETOOTH_DEVICE_INFO* out)
 
 static BOOL TryConnectRemembered(void)
 {
-    HANDLE radio = OpenRadio();
-    if (!radio) return FALSE;
+    Radio r;
+    if (!OpenRadio(&r)) return FALSE;
 
     BLUETOOTH_DEVICE_INFO di;
     ZeroMemory(&di, sizeof(di));
     di.dwSize = sizeof(di);
 
     BOOL ok = FALSE;
-    if (FindWiimote(radio, FALSE, &di) && di.fAuthenticated) {
-        DWORD hr = BluetoothSetServiceState(radio, &di, &kHidServiceUuid, BLUETOOTH_SERVICE_ENABLE);
+    if (FindWiimote(r.radio, FALSE, &di) && di.fAuthenticated) {
+        DWORD hr = BluetoothSetServiceState(r.radio, &di, &kHidServiceUuid, BLUETOOTH_SERVICE_ENABLE);
         ok = (hr == ERROR_SUCCESS || hr == ERROR_SERVICE_ALREADY_RUNNING);
     }
-    CloseHandle(radio);
+    CloseRadio(&r);
     return ok;
 }
 
 static BOOL AnyRememberedWiimote(void)
 {
-    HANDLE radio = OpenRadio();
-    if (!radio) return FALSE;
+    Radio r;
+    if (!OpenRadio(&r)) return FALSE;
     BLUETOOTH_DEVICE_INFO di;
     ZeroMemory(&di, sizeof(di));
     di.dwSize = sizeof(di);
-    BOOL found = FindWiimote(radio, FALSE, &di);
-    CloseHandle(radio);
+    BOOL found = FindWiimote(r.radio, FALSE, &di);
+    CloseRadio(&r);
     return found;
 }
 
@@ -671,8 +691,8 @@ static BOOL EnableHidService(HANDLE radio, BLUETOOTH_DEVICE_INFO* di)
 // Scan (optionally with inquiry), authenticate and enable the HID service.
 static BOOL PairFlow(BOOL inquiry)
 {
-    HANDLE radio = OpenRadio();
-    if (!radio) {
+    Radio r;
+    if (!OpenRadio(&r)) {
         Publish(WMS_ERROR, L"블루투스 어댑터를 찾을 수 없습니다. 어댑터가 켜져 있는지 확인해 주세요.");
         return FALSE;
     }
@@ -684,19 +704,19 @@ static BOOL PairFlow(BOOL inquiry)
     BOOL found = FALSE;
 
     if (!inquiry) {
-        found = FindWiimote(radio, FALSE, &di);
+        found = FindWiimote(r.radio, FALSE, &di);
     } else {
         for (int round = 1; round <= WIIMOTE_MAX_SCAN && !found; ++round) {
             if (IsQuit()) break;
             Publish(WMS_SCANNING,
                     L"Wii 리모컨 찾는 중... 리모컨 뒤 빨간 SYNC 버튼을 누르세요 (%d/%d)",
                     round, WIIMOTE_MAX_SCAN);
-            found = FindWiimote(radio, TRUE, &di);
+            found = FindWiimote(r.radio, TRUE, &di);
         }
     }
 
     if (!found) {
-        CloseHandle(radio);
+        CloseRadio(&r);
         return FALSE;
     }
 
@@ -706,11 +726,11 @@ static BOOL PairFlow(BOOL inquiry)
         Publish(WMS_PAIRING, L"PIN 인증 중... 리모컨 MAC 6바이트를 자동으로 보냅니다.");
 
         HBLUETOOTH_AUTHENTICATION_REGISTRATION reg = NULL;
-        g_authRadio = radio;
+        g_authRadio = r.radio;
 
         DWORD regErr = BluetoothRegisterForAuthenticationEx(&di, &reg, AuthCallback, NULL);
         if (regErr == ERROR_SUCCESS) {
-            BluetoothAuthenticateDeviceEx(NULL, radio, &di, NULL, MITMProtectionNotRequired);
+            BluetoothAuthenticateDeviceEx(NULL, r.radio, &di, NULL, MITMProtectionNotRequired);
 
             for (int i = 0; i < 60 && !IsQuit(); ++i) {   // up to 12 s
                 Sleep(200);
@@ -718,7 +738,7 @@ static BOOL PairFlow(BOOL inquiry)
                 ZeroMemory(&probe, sizeof(probe));
                 probe.dwSize = sizeof(probe);
                 probe.Address = di.Address;
-                if (BluetoothGetDeviceInfo(radio, &probe) == ERROR_SUCCESS && probe.fAuthenticated) {
+                if (BluetoothGetDeviceInfo(r.radio, &probe) == ERROR_SUCCESS && probe.fAuthenticated) {
                     di = probe;
                     di.dwSize = sizeof(di);
                     break;
@@ -731,14 +751,14 @@ static BOOL PairFlow(BOOL inquiry)
     }
 
     if (!di.fAuthenticated) {
-        CloseHandle(radio);
+        CloseRadio(&r);
         Publish(WMS_ERROR, L"PIN 인증에 실패했습니다. 리모컨의 SYNC 버튼을 다시 누르고 시도해 주세요.");
         return FALSE;
     }
 
     Publish(WMS_PAIRING, L"HID 서비스 활성화 중...");
-    EnableHidService(radio, &di);
-    CloseHandle(radio);
+    EnableHidService(r.radio, &di);
+    CloseRadio(&r);
     return TRUE;
 }
 
