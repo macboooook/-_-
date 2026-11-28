@@ -43,10 +43,3 @@ set_target_properties(WiimoteAirMouse PROPERTIES
     VS_DPI_AWARE "PerMonitor"
 )
 
-# The guide photos live next to the exe; copy them if present.
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets")
-    add_custom_command(TARGET WiimoteAirMouse POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets"
-                "$<TARGET_FILE_DIR:WiimoteAirMouse>/assets")
-endif()

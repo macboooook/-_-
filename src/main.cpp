@@ -35,7 +35,6 @@ using namespace Gdiplus;
 #define IDC_INVX      5
 #define IDC_INVY      6
 #define IDL_EXIT      7
-#define IDC_PTR       8
 
 #define IDM_SHOW      40001
 #define IDM_PAUSE     40002
@@ -68,8 +67,6 @@ static int       g_clientW = 0, g_clientH = 0;
 static float     g_scroll = 0.0f, g_contentH = 0.0f;
 static WmSettings g_set;
 static WmSnapshot g_snap;
-static Image*    g_guide = NULL;
-static std::wstring g_guideName;
 static BOOL      g_trayAdded = FALSE;
 static BOOL      g_trayHintShown = FALSE;
 static BOOL      g_exiting = FALSE;
@@ -78,12 +75,6 @@ static int       g_dragId = 0;
 static BOOL      g_tracking = FALSE;
 static UINT_PTR  g_timer = 0;
 static DWORD     g_startTick = 0;
-static BOOL      g_pointerOn = TRUE;    // on-screen pointer ring
-
-// pointer overlay (defined further down)
-static void PointerHide(void);
-static void PointerSync(void);
-static void PointerDropSurface(void);
 
 // ---------------------------------------------------------------- fonts
 
@@ -161,9 +152,9 @@ struct Lay {
     RectF statusCard, setCard, pairCard, ctrlCard;
     RectF btnScan, btnPause;
     RectF sensLabel, sensValue, sensTrack, deadLabel, deadValue, deadTrack;
-    RectF chipX, chipY, chipP;
+    RectF chipX, chipY;
     RectF statusTitle, statusDetail, tiltBox;
-    RectF pairTitle, imgBox, pairNote;
+    RectF pairTitle, pairNote;
     RectF ctrlTitle;
     float ctrlRowsTop;
     RectF footer, exitLink;
@@ -295,7 +286,6 @@ static void LoadSettings(void)
     g_set.deadband    = GetPrivateProfileIntW(L"air", L"deadband", 8, ini);
     g_set.invertX     = GetPrivateProfileIntW(L"air", L"invertX", 0, ini) ? TRUE : FALSE;
     g_set.invertY     = GetPrivateProfileIntW(L"air", L"invertY", 1, ini) ? TRUE : FALSE;
-    g_pointerOn       = GetPrivateProfileIntW(L"ui", L"pointer", 1, ini) ? TRUE : FALSE;
 
     if (g_set.sensitivity < 1)  g_set.sensitivity = 1;
     if (g_set.sensitivity > 10) g_set.sensitivity = 10;
@@ -314,40 +304,11 @@ static void SaveSettings(void)
     WritePrivateProfileStringW(L"air", L"deadband", buf, ini);
     WritePrivateProfileStringW(L"air", L"invertX", g_set.invertX ? L"1" : L"0", ini);
     WritePrivateProfileStringW(L"air", L"invertY", g_set.invertY ? L"1" : L"0", ini);
-    WritePrivateProfileStringW(L"ui", L"pointer", g_pointerOn ? L"1" : L"0", ini);
 }
 
 static void ApplySettings(void)
 {
     WmSetSettings(&g_set);
-}
-
-// ---------------------------------------------------------------- guide image
-
-static void LoadGuideImage(void)
-{
-    WCHAR exe[MAX_PATH] = L"";
-    GetModuleFileNameW(NULL, exe, MAX_PATH);
-    std::wstring dir(exe);
-    size_t slash = dir.find_last_of(L'\\');
-    if (slash != std::wstring::npos) dir = dir.substr(0, slash + 1);
-
-    const WCHAR* names[] = {
-        L"assets\\sync.jpg", L"assets\\sync.png", L"assets\\sync.jpeg",
-        L"assets\\guide.jpg", L"assets\\guide.png",
-        L"assets\\pair.jpg", L"assets\\pair.png"
-    };
-
-    for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); ++i) {
-        std::wstring full = dir + names[i];
-        Image* img = Image::FromFile(full.c_str());
-        if (img && img->GetLastStatus() == Ok) {
-            g_guide = img;
-            g_guideName = names[i];
-            return;
-        }
-        delete img;
-    }
 }
 
 // ---------------------------------------------------------------- layout build
@@ -407,13 +368,11 @@ static void BuildLayout(void)
     L.deadTrack = RectF(innerX, y + S(140), innerW, S(6));
     L.chipX = RectF(innerX, y + S(162), S(112), S(28));
     L.chipY = RectF(innerX + S(112) + S(8), y + S(162), S(112), S(28));
-    L.chipP = RectF(innerX + S(240), y + S(162), S(118), S(28));
 
     AddHit(IDS_SENS, HK_SLIDER, RectF(innerX, y + S(66), innerW, S(32)));
     AddHit(IDS_DEAD, HK_SLIDER, RectF(innerX, y + S(126), innerW, S(32)));
     AddHit(IDC_INVX, HK_CHIP, L.chipX);
     AddHit(IDC_INVY, HK_CHIP, L.chipY);
-    AddHit(IDC_PTR,  HK_CHIP, L.chipP);
     y += setH + S(14);
 
     // pairing card
@@ -438,10 +397,6 @@ static void BuildLayout(void)
     }
 
     cy += totalSteps;
-
-    float imgH = g_guide ? S(200) : S(86);
-    L.imgBox = RectF(innerX, cy + S(2), innerW, imgH);
-    cy += imgH + S(14);
 
     const WCHAR* note =
         L"Windows 설정의 [Bluetooth 장치 추가]로는 PIN 입력 단계에서 막힙니다. "
@@ -598,37 +553,6 @@ static void DrawStep(Graphics& g, float y, int index, const WCHAR* text, float x
     Txt(g, text, tr, F.body, Color(255, 206, 213, 224), AL_NEAR, TRUE, FALSE);
 }
 
-static void DrawGuideImage(Graphics& g)
-{
-    RectF box = L.imgBox;
-    float rad = S(12);
-
-    if (!g_guide) {
-        FillRound(g, box, rad, kInner);
-        StrokeRound(g, box, rad, kBorder, 1.0f);
-        Txt(g, L"가이드 사진 자리 · assets\\sync.jpg 를 넣으면 여기에 표시됩니다",
-            RectF(box.X + S(16), box.Y, box.Width - S(32), box.Height),
-            F.small, kDim, AL_CENTER, TRUE, TRUE);
-        return;
-    }
-
-    GraphicsPath clip;
-    AddRound(clip, box, rad);
-    g.SetClip(&clip);
-
-    float iw = (float)g_guide->GetWidth();
-    float ih = (float)g_guide->GetHeight();
-    if (iw > 0 && ih > 0) {
-        float sc = box.Width / iw;
-        if (ih * sc > box.Height) sc = box.Height / ih;
-        float w = iw * sc, h = ih * sc;
-        RectF dst(box.X + (box.Width - w) / 2, box.Y + (box.Height - h) / 2, w, h);
-        g.DrawImage(g_guide, dst);
-    }
-    g.ResetClip();
-    StrokeRound(g, box, rad, kBorder, 1.0f);
-}
-
 static void DrawUI(Graphics& g)
 {
     g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -739,7 +663,6 @@ static void DrawUI(Graphics& g)
 
     DrawChip(g, L.chipX, L"X축 반전", g_set.invertX, g_hoverId == IDC_INVX);
     DrawChip(g, L.chipY, L"Y축 반전", g_set.invertY, g_hoverId == IDC_INVY);
-    DrawChip(g, L.chipP, L"포인터 링", g_pointerOn, g_hoverId == IDC_PTR);
 
     // ---- pairing card
     DrawCard(g, L.pairCard);
@@ -762,7 +685,6 @@ static void DrawUI(Graphics& g)
         }
     }
 
-    DrawGuideImage(g);
     {
         const WCHAR* note =
             L"Windows 설정의 [Bluetooth 장치 추가]로는 PIN 입력 단계에서 막힙니다. "
@@ -937,7 +859,6 @@ static void DoExit(HWND hwnd)
     if (g_exiting) return;
     g_exiting = TRUE;
     if (g_timer) { KillTimer(hwnd, (UINT_PTR)1); g_timer = 0; }
-    PointerHide();
     WmStop();
     TrayRemove();
     DestroyWindow(hwnd);
@@ -1009,193 +930,6 @@ static void UpdateHover(float sx, float sy)
     }
 }
 
-// ---------------------------------------------------------------- pointer overlay
-//
-// A small click-through, non-activating, topmost layered window that draws a
-// translucent blue pointer ring around the cursor while B is held, so the user
-// can see where the air mouse is aiming. It never takes focus or input.
-
-#define WMP_CLASSNAME L"WiimoteAirMousePointer"
-#define WMP_TIMER     2
-#define WMP_DESIGN    56          // window size at 96 dpi, in px
-
-static HWND    g_ptrWnd    = NULL;
-static HBITMAP g_ptrDib    = NULL;
-static HDC     g_ptrMemDc  = NULL;
-static void*   g_ptrBits   = NULL;
-static int     g_ptrPx     = 0;       // built surface size, device px
-static BOOL    g_ptrShown  = FALSE;
-static BOOL    g_ptrTicking = FALSE;
-
-static void PointerDropSurface(void)
-{
-    if (g_ptrMemDc) { DeleteDC(g_ptrMemDc); g_ptrMemDc = NULL; }
-    if (g_ptrDib)   { DeleteObject(g_ptrDib); g_ptrDib = NULL; }
-    g_ptrBits = NULL;
-    g_ptrPx = 0;
-}
-
-static LRESULT CALLBACK PointerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    if (msg == WM_NCHITTEST)     return HTTRANSPARENT;
-    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-static BOOL PointerEnsureWindow(void)
-{
-    if (g_ptrWnd) return TRUE;
-
-    WNDCLASSEXW wc;
-    ZeroMemory(&wc, sizeof(wc));
-    wc.cbSize = sizeof(wc);
-    wc.style = 0;
-    wc.lpfnWndProc = PointerProc;
-    wc.hInstance = g_inst;
-    wc.hCursor = NULL;
-    wc.lpszClassName = WMP_CLASSNAME;
-    RegisterClassExW(&wc);           // ERROR_CLASS_ALREADY_EXISTS is fine
-
-    g_ptrWnd = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        WMP_CLASSNAME, L"", WS_POPUP,
-        0, 0, WMP_DESIGN, WMP_DESIGN, NULL, NULL, g_inst, NULL);
-    return g_ptrWnd != NULL;
-}
-
-// Paint the ring into a premultiplied 32bpp DIB section, which is what
-// UpdateLayeredWindow(ULW_ALPHA) expects.
-static BOOL PointerBuildSurface(int size)
-{
-    PointerDropSurface();
-
-    BITMAPINFO bi;
-    ZeroMemory(&bi, sizeof(bi));
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = size;
-    bi.bmiHeader.biHeight = -size;      // top-down
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-
-    void* bits = NULL;
-    HBITMAP dib = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
-    if (!dib || !bits) { if (dib) DeleteObject(dib); return FALSE; }
-
-    HDC dc = CreateCompatibleDC(NULL);
-    if (!dc) { DeleteObject(dib); return FALSE; }
-    HGDIOBJ old = SelectObject(dc, dib);
-
-    {
-        Bitmap bmp(size, size, size * 4, PixelFormat32bppPARGB, (BYTE*)bits);
-        Graphics g(&bmp);
-        g.SetSmoothingMode(SmoothingModeAntiAlias);
-        g.SetCompositingMode(CompositingModeSourceCopy);
-        g.Clear(Color(0, 0, 0, 0));
-        g.SetCompositingMode(CompositingModeSourceOver);
-
-        const float cx = size / 2.0f;
-        const float cy = size / 2.0f;
-        const float u  = (float)size / (float)WMP_DESIGN;   // 56px reference
-
-        // soft outer halo
-        for (int i = 0; i < 4; ++i) {
-            float r = 18.0f * u + (float)(4 - i) * 2.0f * u;
-            BYTE a = (BYTE)(16 + i * 12);
-            Pen pen(Color(a, 118, 200, 255), 2.0f * u);
-            g.DrawEllipse(&pen, cx - r, cy - r, r * 2, r * 2);
-        }
-        // main ring
-        {
-            float r = 18.0f * u;
-            Pen pen(Color(205, 130, 200, 255), 2.4f * u);
-            g.DrawEllipse(&pen, cx - r, cy - r, r * 2, r * 2);
-        }
-        // four ticks
-        {
-            Pen pen(Color(150, 155, 212, 255), 1.6f * u);
-            float r0 = 21.5f * u, r1 = 25.0f * u;
-            g.DrawLine(&pen, cx, cy - r1, cx, cy - r0);
-            g.DrawLine(&pen, cx, cy + r0, cx, cy + r1);
-            g.DrawLine(&pen, cx - r1, cy, cx - r0, cy);
-            g.DrawLine(&pen, cx + r0, cy, cx + r1, cy);
-        }
-        // centre dot
-        {
-            float r = 2.6f * u;
-            SolidBrush dot(Color(240, 226, 240, 255));
-            g.FillEllipse(&dot, cx - r, cy - r, r * 2, r * 2);
-        }
-    }
-
-    SelectObject(dc, old);
-    g_ptrDib   = dib;
-    g_ptrMemDc = dc;
-    g_ptrBits  = bits;
-    g_ptrPx    = size;
-    return TRUE;
-}
-
-static void PointerHide(void)
-{
-    if (g_ptrShown && g_ptrWnd) {
-        ShowWindow(g_ptrWnd, SW_HIDE);
-        g_ptrShown = FALSE;
-    }
-    if (g_ptrTicking && g_hwnd) {
-        KillTimer(g_hwnd, (UINT_PTR)WMP_TIMER);
-        g_ptrTicking = FALSE;
-    }
-}
-
-static void PointerPlace(void)
-{
-    if (!g_ptrWnd || !g_ptrMemDc || g_ptrPx <= 0) return;
-
-    POINT cur;
-    if (!GetCursorPos(&cur)) return;
-
-    POINT src = { 0, 0 };
-    SIZE  sz  = { g_ptrPx, g_ptrPx };
-    POINT dst = { cur.x - g_ptrPx / 2, cur.y - g_ptrPx / 2 };
-
-    BLENDFUNCTION bf;
-    bf.BlendOp = AC_SRC_OVER;
-    bf.BlendFlags = 0;
-    bf.SourceConstantAlpha = 255;
-    bf.AlphaFormat = AC_SRC_ALPHA;
-
-    UpdateLayeredWindow(g_ptrWnd, NULL, &dst, &sz, g_ptrMemDc, &src, 0, &bf, ULW_ALPHA);
-}
-
-static void PointerTick(void)
-{
-    int size = (int)(S((float)WMP_DESIGN) + 0.5f);
-    if (size < 24) size = 24;
-    if (size != g_ptrPx && !PointerBuildSurface(size)) { PointerHide(); return; }
-    if (!PointerEnsureWindow()) { PointerHide(); return; }
-
-    PointerPlace();
-    if (!g_ptrShown) {
-        ShowWindow(g_ptrWnd, SW_SHOWNOACTIVATE);
-        g_ptrShown = TRUE;
-    }
-}
-
-// Called by the UI whenever the snapshot changes: show the ring only while B is
-// held on a live connection with the option on, and follow it with a fast timer.
-static void PointerSync(void)
-{
-    BOOL want = g_pointerOn && g_snap.pointer && g_snap.status == WMS_ACTIVE;
-    if (!want) { PointerHide(); return; }
-
-    if (!g_ptrTicking && g_hwnd) {
-        g_ptrTicking = (SetTimer(g_hwnd, (UINT_PTR)WMP_TIMER, 16, NULL) != 0);
-    }
-    PointerTick();
-}
-
 // ---------------------------------------------------------------- window proc
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1221,18 +955,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_APP_ENGINE:
         RefreshSnapshot();
-        PointerSync();
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
 
     case WM_TIMER:
-        if (wp == WMP_TIMER) {
-            PointerTick();
-            return 0;
-        }
         if (wp == 1) {
             RefreshSnapshot();
-            PointerSync();
             int st = g_snap.status;
             if (st == WMS_SCANNING || st == WMS_PAIRING || st == WMS_CONNECTING ||
                 st == WMS_ACTIVE || st == WMS_PAUSED) {
@@ -1300,13 +1028,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
-            if (id == IDC_PTR) {
-                g_pointerOn = g_pointerOn ? FALSE : TRUE;
-                SaveSettings();
-                if (g_pointerOn) PointerSync(); else PointerHide();
-                InvalidateRect(hwnd, NULL, FALSE);
-                return 0;
-            }
             if (id == IDL_EXIT) {
                 DoExit(hwnd);
                 return 0;
@@ -1371,9 +1092,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_DESTROY:
-        PointerHide();
-        if (g_ptrWnd) { DestroyWindow(g_ptrWnd); g_ptrWnd = NULL; }
-        PointerDropSurface();
         PostQuitMessage(0);
         return 0;
     }
@@ -1450,7 +1168,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
     }
 
     LoadSettings();
-    LoadGuideImage();
 
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
@@ -1527,7 +1244,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
         TrayRemove();
     }
 
-    if (g_guide) { delete g_guide; g_guide = NULL; }
     delete g_measure;
     g_measure = NULL;
     if (g_measureDc) { ReleaseDC(NULL, g_measureDc); g_measureDc = NULL; }

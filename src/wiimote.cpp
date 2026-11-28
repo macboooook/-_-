@@ -66,6 +66,8 @@ static volatile LONG    g_scan;
 static volatile LONG    g_paused;
 
 static HANDLE g_authRadio = NULL;   // radio handle valid during pairing (for the callback)
+static BYTE   g_authPin[6] = { 0 }; // PIN to answer the callback with (see AuthCallback)
+static BOOL   g_authPinValid = FALSE;
 
 static BOOL IsQuit(void)  { return InterlockedCompareExchange(&g_quit, 0, 0) != 0; }
 static BOOL TakeScan(void){ return InterlockedExchange(&g_scan, 0) != 0; }
@@ -106,21 +108,6 @@ static void PublishCalibrated(BOOL on)
     if (n) PostMessageW(n, WM_APP_ENGINE, 0, 0);
 }
 
-// B-held state for the on-screen pointer ring. Posted only when it changes, so
-// the UI thread is not woken on every report.
-static void PublishPointer(BOOL on)
-{
-    EnterCriticalSection(&g_cs);
-    if (g_snap.pointer == on) {
-        LeaveCriticalSection(&g_cs);
-        return;
-    }
-    g_snap.pointer = on;
-    HWND n = g_notify;
-    LeaveCriticalSection(&g_cs);
-    if (n) PostMessageW(n, WM_APP_ENGINE, 0, 0);
-}
-
 static void SetDeviceName(const WCHAR* name)
 {
     EnterCriticalSection(&g_cs);
@@ -128,6 +115,14 @@ static void SetDeviceName(const WCHAR* name)
     HWND n = g_notify;
     LeaveCriticalSection(&g_cs);
     if (n) PostMessageW(n, WM_APP_ENGINE, 0, 0);
+}
+
+static int SnapshotStatus(void)
+{
+    EnterCriticalSection(&g_cs);
+    int st = g_snap.status;
+    LeaveCriticalSection(&g_cs);
+    return st;
 }
 
 static void SetLiveAccel(int x, int y, int z, int reports)
@@ -182,7 +177,6 @@ void WmSetPaused(BOOL paused)
     g_snap.paused = paused ? TRUE : FALSE;
     if (paused) {
         if (g_snap.status == WMS_ACTIVE) g_snap.status = WMS_PAUSED;
-        g_snap.pointer = FALSE;
     } else {
         if (g_snap.status == WMS_PAUSED) g_snap.status = WMS_ACTIVE;
     }
@@ -456,13 +450,9 @@ static void ProcessReport(MouseState* m, const BYTE* b, DWORD n, int* reportCoun
     }
 
     if (WmIsPaused()) {
-        PublishPointer(FALSE);
         m->prevButtons = buttons;
         return;
     }
-
-    // B held drives the cursor: let the UI show the pointer ring.
-    PublishPointer((buttons & WBTN_B) != 0);
 
     // A -> left click (holding keeps it down, so drag works)
     {
@@ -617,7 +607,6 @@ static void RunMouseLoop(HidDevice* dev)
         if (got > 0) ProcessReport(&m, &buf[0], got, &reports);
     }
 
-    PublishPointer(FALSE);
     CloseHandle(ov.hEvent);
 }
 
@@ -630,17 +619,53 @@ static BOOL CALLBACK AuthCallback(LPVOID pvParam, PBLUETOOTH_AUTHENTICATION_CALL
 
     // The Wiimote PIN is its own BD_ADDR in little endian order, which is exactly
     // what BLUETOOTH_ADDRESS.rgBytes already holds (0 <-> last octet of the printed MAC).
+    // A 1+2 (temporary) connection uses the host radio's address as the PIN
+    // instead; the pairing flow puts that in g_authPin before it starts.
     BLUETOOTH_AUTHENTICATE_RESPONSE resp;
     ZeroMemory(&resp, sizeof(resp));
     resp.bthAddressRemote = p->deviceInfo.Address;
     resp.authMethod = BLUETOOTH_AUTHENTICATION_METHOD_LEGACY;
     for (int i = 0; i < 6; ++i)
-        resp.pinInfo.pin[i] = p->deviceInfo.Address.rgBytes[i];
+        resp.pinInfo.pin[i] = g_authPinValid ? g_authPin[i] : p->deviceInfo.Address.rgBytes[i];
     resp.pinInfo.pinLength = 6;
     resp.negativeResponse = 0;
 
     BluetoothSendAuthenticationResponseEx(g_authRadio, &resp);
     return TRUE;
+}
+
+// One authentication attempt with an explicit 6-byte PIN. The callback must
+// already be registered (see PairFlow); the return value is the Bluetooth stack's
+// own answer: ERROR_SUCCESS means the exchange finished, WAIT_TIMEOUT and friends
+// mean nothing answered.
+static DWORD AuthenticateWithPin(HANDLE radio, BLUETOOTH_DEVICE_INFO* di, const BYTE* pin)
+{
+    for (int i = 0; i < 6; ++i) g_authPin[i] = pin[i];
+    g_authPinValid = TRUE;
+
+    DWORD ret = BluetoothAuthenticateDeviceEx(NULL, radio, di, NULL, MITMProtectionNotRequired);
+
+    g_authPinValid = FALSE;
+    return ret;
+}
+
+// Poll until Windows reports the device as authenticated (the pairing records are
+// written asynchronously), giving up after polls * 200 ms.
+static BOOL IsAuthenticatedNow(HANDLE radio, BLUETOOTH_DEVICE_INFO* di, int polls)
+{
+    for (int i = 0; i < polls && !IsQuit(); ++i) {
+        BLUETOOTH_DEVICE_INFO probe;
+        ZeroMemory(&probe, sizeof(probe));
+        probe.dwSize = sizeof(probe);
+        probe.Address = di->Address;
+        if (BluetoothGetDeviceInfo(radio, &probe) == ERROR_SUCCESS && probe.fAuthenticated) {
+            *di = probe;
+            di->dwSize = sizeof(*di);
+            return TRUE;
+        }
+        Sleep(200);
+    }
+    return FALSE;
 }
 
 // A radio handle plus the enumeration handle that produced it. Both are kept
@@ -712,6 +737,9 @@ static BOOL FindWiimote(HANDLE radio, BOOL inquiry, BLUETOOTH_DEVICE_INFO* out)
     return found;
 }
 
+// Enable the HID service of an already-paired remote. BluetoothSetServiceState is
+// a heavy call for the Windows 11 HidBth driver, so this runs once at startup and
+// after a pairing only - never from the idle loop.
 static BOOL TryConnectRemembered(void)
 {
     Radio r;
@@ -742,6 +770,48 @@ static BOOL AnyRememberedWiimote(void)
     return found;
 }
 
+// Drop remembered RVL-CNT-01 records that are not connected right now. Windows
+// hands such a stale record back to a new pairing, pairs with the ghost instead
+// of the live remote and leaves a HID node in "Code 31"; starting a manual
+// pairing from a clean list is what stops that loop.
+static int RemoveGhostWiimotes(HANDLE radio)
+{
+    BLUETOOTH_DEVICE_SEARCH_PARAMS sp;
+    ZeroMemory(&sp, sizeof(sp));
+    sp.dwSize = sizeof(sp);
+    sp.fReturnAuthenticated = TRUE;
+    sp.fReturnRemembered = TRUE;
+    sp.fReturnUnknown = TRUE;
+    sp.fReturnConnected = TRUE;
+    sp.fIssueInquiry = FALSE;
+    sp.cTimeoutMultiplier = 0;
+    sp.hRadio = radio;
+
+    BLUETOOTH_DEVICE_INFO di;
+    ZeroMemory(&di, sizeof(di));
+    di.dwSize = sizeof(di);
+
+    // Collect first, remove afterwards: the find handle and the device list must
+    // not be mutated while it is being enumerated.
+    std::vector<BLUETOOTH_ADDRESS> ghosts;
+    HBLUETOOTH_DEVICE_FIND find = BluetoothFindFirstDevice(&sp, &di);
+    if (!find) return 0;
+
+    do {
+        if (di.dwSize == 0) di.dwSize = sizeof(di);
+        if (IsWiimoteName(di.szName) && !di.fConnected)
+            ghosts.push_back(di.Address);
+        di.dwSize = sizeof(di);
+    } while (BluetoothFindNextDevice(find, &di));
+
+    BluetoothFindDeviceClose(find);
+
+    int removed = 0;
+    for (size_t i = 0; i < ghosts.size(); ++i)
+        if (BluetoothRemoveDevice(&ghosts[i]) == ERROR_SUCCESS) ++removed;
+    return removed;
+}
+
 static BOOL EnableHidService(HANDLE radio, BLUETOOTH_DEVICE_INFO* di)
 {
     DWORD hr = BluetoothSetServiceState(radio, di, &kHidServiceUuid, BLUETOOTH_SERVICE_ENABLE);
@@ -766,6 +836,14 @@ static BOOL PairFlow(BOOL inquiry)
     if (!inquiry) {
         found = FindWiimote(r.radio, FALSE, &di);
     } else {
+        // A manual pairing is the moment to clear stale records: the inquiry
+        // enumerates remembered devices too, so a ghost would be picked first.
+        int ghosts = RemoveGhostWiimotes(r.radio);
+        if (ghosts > 0) {
+            Publish(WMS_SCANNING, L"이미 고장 난 등록 정보 %d개를 지웠습니다. 리모컨의 빨간 SYNC 버튼을 누르세요.",
+                    ghosts);
+        }
+
         for (int round = 1; round <= WIIMOTE_MAX_SCAN && !found; ++round) {
             if (IsQuit()) break;
             Publish(WMS_SCANNING,
@@ -783,37 +861,52 @@ static BOOL PairFlow(BOOL inquiry)
     SetDeviceName(di.szName[0] ? di.szName : L"Nintendo RVL-CNT-01");
 
     if (!di.fAuthenticated) {
-        Publish(WMS_PAIRING, L"PIN 인증 중... 리모컨 MAC 6바이트를 자동으로 보냅니다.");
+        BYTE pin[6];
+        for (int i = 0; i < 6; ++i) pin[i] = di.Address.rgBytes[i];
 
+        // One registration covers both attempts and the poll windows between
+        // them, so a late callback still finds a radio to answer on.
         HBLUETOOTH_AUTHENTICATION_REGISTRATION reg = NULL;
         g_authRadio = r.radio;
 
-        DWORD regErr = BluetoothRegisterForAuthenticationEx(&di, &reg, AuthCallback, NULL);
-        if (regErr == ERROR_SUCCESS) {
-            BluetoothAuthenticateDeviceEx(NULL, r.radio, &di, NULL, MITMProtectionNotRequired);
+        BOOL authed = FALSE;
+        if (BluetoothRegisterForAuthenticationEx(&di, &reg, AuthCallback, NULL) == ERROR_SUCCESS) {
+            // 1) SYNC pairing: the PIN is the remote's own MAC, reversed.
+            Publish(WMS_PAIRING, L"PIN 인증 중... 리모컨 MAC 6바이트를 자동으로 보냅니다.");
+            DWORD ret = AuthenticateWithPin(r.radio, &di, pin);
 
-            for (int i = 0; i < 60 && !IsQuit(); ++i) {   // up to 12 s
-                Sleep(200);
-                BLUETOOTH_DEVICE_INFO probe;
-                ZeroMemory(&probe, sizeof(probe));
-                probe.dwSize = sizeof(probe);
-                probe.Address = di.Address;
-                if (BluetoothGetDeviceInfo(r.radio, &probe) == ERROR_SUCCESS && probe.fAuthenticated) {
-                    di = probe;
-                    di.dwSize = sizeof(di);
-                    break;
+            // ERROR_SUCCESS means the exchange completed; anything else means
+            // nothing answered, so do not sit in a long poll loop.
+            authed = IsAuthenticatedNow(r.radio, &di, ret == ERROR_SUCCESS ? 20 : 5);
+
+            if (!authed) {
+                // 2) 1+2 temporary connection: the PIN is the host radio address.
+                BLUETOOTH_RADIO_INFO ri;
+                ZeroMemory(&ri, sizeof(ri));
+                ri.dwSize = sizeof(ri);
+                if (BluetoothGetRadioInfo(r.radio, &ri) == ERROR_SUCCESS) {
+                    BYTE radioPin[6];
+                    for (int i = 0; i < 6; ++i) radioPin[i] = ri.address.rgBytes[i];
+
+                    Publish(WMS_PAIRING, L"PIN 인증 재시도 중... 1+2 임시 연결용 라디오 MAC으로 시도합니다.");
+                    ret = AuthenticateWithPin(r.radio, &di, radioPin);
+                    authed = IsAuthenticatedNow(r.radio, &di, ret == ERROR_SUCCESS ? 20 : 5);
                 }
             }
         }
 
         if (reg) BluetoothUnregisterAuthentication(reg);
         g_authRadio = NULL;
-    }
+        g_authPinValid = FALSE;
 
-    if (!di.fAuthenticated) {
-        CloseRadio(&r);
-        Publish(WMS_ERROR, L"PIN 인증에 실패했습니다. 리모컨의 SYNC 버튼을 다시 누르고 시도해 주세요.");
-        return FALSE;
+        if (!authed) {
+            // Leave no half-made record behind, otherwise the next attempt picks
+            // the ghost up again and Windows ends at Code 31.
+            BluetoothRemoveDevice(&di.Address);
+            CloseRadio(&r);
+            Publish(WMS_ERROR, L"PIN 인증에 실패했습니다. 리모컨의 SYNC 버튼(또는 1+2)을 다시 누르고 시도해 주세요.");
+            return FALSE;
+        }
     }
 
     Publish(WMS_PAIRING, L"HID 서비스 활성화 중...");
@@ -828,9 +921,8 @@ static DWORD WINAPI EngineProc(LPVOID param)
 {
     (void)param;
 
-    BOOL first = TRUE;
-    BOOL hasRemembered = FALSE;
-    DWORD lastRemembered = 0;
+    BOOL  first = TRUE;
+    BOOL  idleHinted = FALSE;
 
     while (!IsQuit()) {
         // 1) already connected / paired -> straight into air mouse mode
@@ -841,25 +933,27 @@ static DWORD WINAPI EngineProc(LPVOID param)
             CloseHandle(dev.h);
             if (IsQuit()) break;
             Publish(WMS_DISCONNECTED, L"리모컨 연결이 끊겼습니다. 다시 연결하는 중...");
+            idleHinted = FALSE;
             continue;
         }
 
-        // 2) first run: look for a paired remote without inquiry, then scan once
+        // 2) first run: look for a paired remote, kick its HID service once, then
+        //    leave it to Windows (pressing A reconnects the remote by itself)
         if (first) {
             first = FALSE;
-            hasRemembered = AnyRememberedWiimote();
-            if (hasRemembered) {
+            if (AnyRememberedWiimote()) {
                 Publish(WMS_CONNECTING, L"등록된 리모컨에 연결하는 중... 리모컨의 A 버튼을 눌러 주세요.");
                 TryConnectRemembered();
-            } else {
-                if (PairFlow(TRUE)) {
-                    hasRemembered = TRUE;
-                    lastRemembered = GetTickCount();
-                    WaitWake(400);
-                    continue;
-                }
-                Publish(WMS_IDLE, L"리모컨을 찾지 못했습니다. 빨간 SYNC 버튼을 누른 뒤 [리모컨 찾기 및 페어링]을 눌러 주세요.");
+                WaitWake(800);
+                continue;
             }
+            if (PairFlow(TRUE)) {
+                WaitWake(400);
+                continue;
+            }
+            if (SnapshotStatus() != WMS_ERROR)
+                Publish(WMS_IDLE, L"리모컨을 찾지 못했습니다. 빨간 SYNC 버튼을 누른 뒤 [리모컨 찾기 및 페어링]을 눌러 주세요.");
+            idleHinted = TRUE;
             continue;
         }
 
@@ -867,22 +961,22 @@ static DWORD WINAPI EngineProc(LPVOID param)
         if (TakeScan()) {
             Publish(WMS_SCANNING, L"Wii 리모컨 찾는 중...");
             if (PairFlow(TRUE)) {
-                hasRemembered = TRUE;
-                lastRemembered = GetTickCount();
                 WaitWake(300);
                 continue;
             }
-            Publish(WMS_IDLE, L"리모컨을 찾지 못했습니다. 빨간 SYNC 버튼을 누른 뒤 다시 시도해 주세요.");
+            if (SnapshotStatus() != WMS_ERROR)
+                Publish(WMS_IDLE, L"리모컨을 찾지 못했습니다. 빨간 SYNC 버튼을 누른 뒤 다시 시도해 주세요.");
+            idleHinted = TRUE;
             continue;
         }
 
-        // 4) idle: keep nudging the remembered remote every couple of seconds
-        DWORD now = GetTickCount();
-        if (hasRemembered && now - lastRemembered > 2500) {
-            lastRemembered = now;
-            if (TryConnectRemembered()) {
-                Publish(WMS_CONNECTING, L"등록된 리모컨에 연결하는 중... 리모컨의 A 버튼을 눌러 주세요.");
-            }
+        // 4) idle: the HID probe at the top of the loop is the only thing running.
+        //    No BluetoothSetServiceState here - calling it every couple of seconds
+        //    wedges the HidBth driver ("드라이버 오류") and is not needed: the A
+        //    button makes Windows reconnect a paired remote on its own.
+        if (!idleHinted) {
+            Publish(WMS_IDLE, L"리모컨의 A 버튼을 누르면 다시 연결됩니다. 안 되면 [리모컨 찾기 및 페어링]을 눌러 주세요.");
+            idleHinted = TRUE;
         }
         WaitWake(500);
     }

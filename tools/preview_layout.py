@@ -108,7 +108,7 @@ def main():
     total += 108 + GAP
     total += 46 + GAP
     total += 206 + GAP
-    pair_h = 18 + 24 + 14 + sum(h + 12 for h in step_h) + 2 + 86 + 14 + note_h + 18
+    pair_h = 18 + 24 + 14 + sum(h + 12 for h in step_h) + note_h + 18
     total += pair_h + GAP
     total += 20 + 24 + 12 + 7 * 32 + 8 + 16
     total += 26 + 18 + 24
@@ -171,7 +171,7 @@ def main():
     thumb = PAD + 20 + innerW * 0.08
     draw.ellipse([thumb - 8, y + 135, thumb + 8, y + 151], fill=(245, 247, 252))
     cxx = PAD + 20
-    for label, on, cw in [("X축 반전", False, 112), ("Y축 반전", True, 112), ("포인터 링", True, 118)]:
+    for label, on, cw in [("X축 반전", False, 112), ("Y축 반전", True, 112)]:
         draw.rounded_rectangle([cxx, y + 162, cxx + cw, y + 190], radius=14,
                                fill=ACCENT_BG if on else INNER,
                                outline=(84, 108, 190) if on else BORDER)
@@ -183,6 +183,7 @@ def main():
 
     # ---- pairing card
     card_top = y
+    card(PAD, card_top, W - PAD * 2, pair_h)
     draw.text((PAD + 20, card_top + 18), "페어링 가이드", font=F_H3, fill=SUB)
     cy2 = card_top + 18 + 24 + 14
     for i, s in enumerate(steps):
@@ -192,11 +193,6 @@ def main():
         text(draw, s, PAD + 20 + 32, cy2, stepW, F_BODY, (206, 213, 224), wrap_width=stepW)
         cy2 += step_h[i] + 12
 
-    img_box = [PAD + 20, cy2 + 2, W - PAD - 20, cy2 + 2 + 86]
-    draw.rounded_rectangle(img_box, radius=12, fill=INNER, outline=BORDER)
-    text(draw, "가이드 사진 자리 · assets\\sync.jpg 를 넣으면 여기에 표시됩니다",
-         img_box[0] + 16, img_box[1] + 30, img_box[2] - img_box[0] - 32, F_SMALL, DIM, "c")
-    cy2 += 86 + 14
     text(draw, note, PAD + 20, cy2, innerW, F_SMALL, DIM, wrap_width=innerW)
     y = card_top + pair_h + GAP
 
