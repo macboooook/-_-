@@ -138,7 +138,7 @@ def main():
     draw.ellipse([tx, y + 16, tx + 46, y + 16 + 46], outline=DIM, width=1)
     # badges
     bx, by = PAD + 20, y + 108 - 30
-    badge = "영점 · 기본값"
+    badge = "영점 · 보정 전"
     bw = draw.textlength(badge, font=F_SMALL) + 20
     draw.rounded_rectangle([bx, by, bx + bw, by + 22], radius=11, fill=INNER)
     draw.text((bx + 10, by + 5), badge, font=F_SMALL, fill=SUB)
@@ -164,20 +164,21 @@ def main():
     thumb = PAD + 20 + innerW * 0.44
     draw.ellipse([thumb - 8, y + 75, thumb + 8, y + 91], fill=(245, 247, 252))
     draw.text((PAD + 20, y + 108), "데드밴드 (손떨림 무시)", font=F_BODY, fill=(206, 213, 224))
-    v2 = "35"
+    v2 = "8"
     draw.text((W - PAD - 20 - draw.textlength(v2, font=F_BODY), y + 108), v2, font=F_BODY, fill=ACCENT)
     draw.rounded_rectangle([PAD + 20, y + 140, W - PAD - 20, y + 146], radius=3, fill=(34, 38, 46))
-    draw.rounded_rectangle([PAD + 20, y + 140, PAD + 20 + innerW * 0.35, y + 146], radius=3, fill=ACCENT)
-    thumb = PAD + 20 + innerW * 0.35
+    draw.rounded_rectangle([PAD + 20, y + 140, PAD + 20 + innerW * 0.08, y + 146], radius=3, fill=ACCENT)
+    thumb = PAD + 20 + innerW * 0.08
     draw.ellipse([thumb - 8, y + 135, thumb + 8, y + 151], fill=(245, 247, 252))
-    for i, (label, on) in enumerate([("X축 반전", False), ("Y축 반전", True)]):
-        cxx = PAD + 20 + i * 120
-        draw.rounded_rectangle([cxx, y + 162, cxx + 112, y + 190], radius=14,
+    cxx = PAD + 20
+    for label, on, cw in [("X축 반전", False, 112), ("Y축 반전", True, 112), ("포인터 링", True, 118)]:
+        draw.rounded_rectangle([cxx, y + 162, cxx + cw, y + 190], radius=14,
                                fill=ACCENT_BG if on else INNER,
                                outline=(84, 108, 190) if on else BORDER)
         dot = 6
         draw.ellipse([cxx + 12, y + 169, cxx + 12 + dot * 2, y + 169 + dot * 2], fill=ACCENT if on else DIM)
         draw.text((cxx + 26, y + 168), label, font=F_SMALL, fill=ACCENT if on else SUB)
+        cxx += cw + 8
     y += 206 + GAP
 
     # ---- pairing card
@@ -204,10 +205,10 @@ def main():
     draw.text((PAD + 20, y + 18), "조작법", font=F_H3, fill=SUB)
     rows = [("B", "누르고 있는 동안 커서 이동 (리모컨 기울이기)"),
             ("Home", "지금 손 자세를 0점(기준)으로 보정"),
-            ("1", "영점 보정 초기화 (기본값)"),
+            ("1", "커서를 화면 정중앙으로 이동"),
             ("A", "좌클릭 (누르고 있으면 드래그)"),
             ("+", "우클릭"),
-            ("↑ / ↓", "마우스 휠 스크롤 (십자키)"),
+            ("↑ / ↓", "누르고 있는 동안 부드럽게 연속 스크롤"),
             ("-", "일시정지 / 재개")]
     ry = y + 54
     for i, (k, desc) in enumerate(rows):

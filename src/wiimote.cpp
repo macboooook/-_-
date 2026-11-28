@@ -106,6 +106,21 @@ static void PublishCalibrated(BOOL on)
     if (n) PostMessageW(n, WM_APP_ENGINE, 0, 0);
 }
 
+// B-held state for the on-screen pointer ring. Posted only when it changes, so
+// the UI thread is not woken on every report.
+static void PublishPointer(BOOL on)
+{
+    EnterCriticalSection(&g_cs);
+    if (g_snap.pointer == on) {
+        LeaveCriticalSection(&g_cs);
+        return;
+    }
+    g_snap.pointer = on;
+    HWND n = g_notify;
+    LeaveCriticalSection(&g_cs);
+    if (n) PostMessageW(n, WM_APP_ENGINE, 0, 0);
+}
+
 static void SetDeviceName(const WCHAR* name)
 {
     EnterCriticalSection(&g_cs);
@@ -167,6 +182,7 @@ void WmSetPaused(BOOL paused)
     g_snap.paused = paused ? TRUE : FALSE;
     if (paused) {
         if (g_snap.status == WMS_ACTIVE) g_snap.status = WMS_PAUSED;
+        g_snap.pointer = FALSE;
     } else {
         if (g_snap.status == WMS_PAUSED) g_snap.status = WMS_ACTIVE;
     }
@@ -220,6 +236,34 @@ static void SendWheel(int delta)
     in.mi.dwFlags = MOUSEEVENTF_WHEEL;
     in.mi.mouseData = (DWORD)delta;
     SendInput(1, &in, sizeof(in));
+}
+
+// Put the cursor in the middle of the monitor it is currently on (the primary
+// monitor when that cannot be determined). The work area is used so the cursor
+// does not land underneath the taskbar.
+static void MoveCursorToScreenCenter(void)
+{
+    POINT pt;
+    if (!GetCursorPos(&pt)) {
+        pt.x = 0;
+        pt.y = 0;
+    }
+
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        RECT r = mi.rcWork;
+        if (r.right <= r.left || r.bottom <= r.top) r = mi.rcMonitor;
+        if (r.right > r.left && r.bottom > r.top) {
+            SetCursorPos((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            return;
+        }
+    }
+
+    SetCursorPos(GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2);
 }
 
 // ---------------------------------------------------------------- HID device
@@ -356,14 +400,17 @@ static BOOL WriteOutputReport(HANDLE h, ULONG outLen, BYTE reportId, const BYTE*
 
 // ---------------------------------------------------------------- mouse engine
 
+// Wheel scrolling while the D-pad is held: units per second (a notch is 120).
+// ~720/s lands around 6 notches a second - smooth, not too fast.
+static const float kScrollUnitsPerSecond = 720.0f;
+
 struct MouseState {
     float offX, offY;
     float accX, accY;
-    float sx, sy;
-    BOOL  smoothInit;
     BOOL  calibrated;
     WORD  prevButtons;
-    DWORD lastWheel;
+    float wheelAcc;
+    DWORD lastTick;
 };
 
 static float Deadband(float v, float d)
@@ -386,32 +433,22 @@ static void ProcessReport(MouseState* m, const BYTE* b, DWORD n, int* reportCoun
     ++(*reportCount);
     SetLiveAccel((int)ax, (int)ay, (int)az, *reportCount);
 
-    if (!m->smoothInit) {
-        m->sx = (float)ax;
-        m->sy = (float)ay;
-        m->smoothInit = TRUE;
-    } else {
-        m->sx = m->sx * 0.65f + (float)ax * 0.35f;
-        m->sy = m->sy * 0.65f + (float)ay * 0.35f;
-    }
+    // Raw acceleration, no smoothing: the cursor answers the very next report.
+    float sx = (float)ax;
+    float sy = (float)ay;
 
     // Home: take the current attitude as the new zero point.
     if ((buttons & WBTN_HOME) && !(m->prevButtons & WBTN_HOME)) {
-        m->offX = m->sx;
-        m->offY = m->sy;
+        m->offX = sx;
+        m->offY = sy;
         m->calibrated = TRUE;
         m->accX = 0.0f;
         m->accY = 0.0f;
         PublishCalibrated(TRUE);
     }
-    // 1: back to the factory zero point.
+    // 1: jump the cursor to the middle of the screen (once per press).
     if ((buttons & WBTN_ONE) && !(m->prevButtons & WBTN_ONE)) {
-        m->offX = 512.0f;
-        m->offY = 512.0f;
-        m->calibrated = FALSE;
-        m->accX = 0.0f;
-        m->accY = 0.0f;
-        PublishCalibrated(FALSE);
+        MoveCursorToScreenCenter();
     }
     // Minus: pause / resume (handled by the UI through the snapshot).
     if ((buttons & WBTN_MINUS) && !(m->prevButtons & WBTN_MINUS)) {
@@ -419,9 +456,13 @@ static void ProcessReport(MouseState* m, const BYTE* b, DWORD n, int* reportCoun
     }
 
     if (WmIsPaused()) {
+        PublishPointer(FALSE);
         m->prevButtons = buttons;
         return;
     }
+
+    // B held drives the cursor: let the UI show the pointer ring.
+    PublishPointer((buttons & WBTN_B) != 0);
 
     // A -> left click (holding keeps it down, so drag works)
     {
@@ -437,12 +478,30 @@ static void ProcessReport(MouseState* m, const BYTE* b, DWORD n, int* reportCoun
         if (now && !was) SendMouseFlags(MOUSEEVENTF_RIGHTDOWN);
         if (!now && was) SendMouseFlags(MOUSEEVENTF_RIGHTUP);
     }
-    // D-pad up / down -> wheel, repeated while held
+    // D-pad up / down -> smooth continuous wheel while held. Instead of one
+    // full notch every 90 ms (which stops and starts), the wheel delta is
+    // accumulated by elapsed time and sent in small pieces each report, so
+    // browsers and documents keep scrolling without stutter.
     {
         DWORD now = GetTickCount();
-        if (now - m->lastWheel >= 90) {
-            if (buttons & WBTN_UP)        { SendWheel(WHEEL_DELTA);     m->lastWheel = now; }
-            else if (buttons & WBTN_DOWN) { SendWheel(-WHEEL_DELTA);     m->lastWheel = now; }
+        float dt = (float)(now - m->lastTick);
+        m->lastTick = now;
+        if (dt < 1.0f)  dt = 1.0f;
+        if (dt > 50.0f) dt = 50.0f;     // ignore stalls / reconnects
+
+        BOOL up   = (buttons & WBTN_UP)   != 0;
+        BOOL down = (buttons & WBTN_DOWN) != 0;
+        int  dir  = (up && !down) ? 1 : ((down && !up) ? -1 : 0);
+
+        if (dir == 0) {
+            m->wheelAcc = 0.0f;
+        } else {
+            m->wheelAcc += (float)dir * kScrollUnitsPerSecond * dt * 0.001f;
+            if (m->wheelAcc >= 8.0f || m->wheelAcc <= -8.0f) {
+                int step = (int)m->wheelAcc;
+                SendWheel(step);
+                m->wheelAcc -= (float)step;
+            }
         }
     }
     // B held -> move the cursor with the tilt
@@ -451,8 +510,8 @@ static void ProcessReport(MouseState* m, const BYTE* b, DWORD n, int* reportCoun
         float gain = 0.04f * (float)s.sensitivity;
         float dead = (float)s.deadband;
 
-        float dx = m->sx - m->offX;
-        float dy = m->sy - m->offY;
+        float dx = sx - m->offX;
+        float dy = sy - m->offY;
         if (s.invertX) dx = -dx;
         if (s.invertY) dy = -dy;
 
@@ -484,7 +543,7 @@ static void RunMouseLoop(HidDevice* dev)
     ZeroMemory(&m, sizeof(m));
     m.offX = 512.0f;
     m.offY = 512.0f;
-    m.lastWheel = GetTickCount();
+    m.lastTick = GetTickCount();
     int reports = 0;
 
     { BYTE p[2] = { 0x00, 0x31 }; WriteOutputReport(dev->h, dev->outLen, 0x12, p, 2); }
@@ -558,6 +617,7 @@ static void RunMouseLoop(HidDevice* dev)
         if (got > 0) ProcessReport(&m, &buf[0], got, &reports);
     }
 
+    PublishPointer(FALSE);
     CloseHandle(ov.hEvent);
 }
 
@@ -841,7 +901,7 @@ void WmStart(HWND notifyWnd)
     lstrcpynW(g_snap.detail, L"리모컨을 켜고 [리모컨 찾기 및 페어링]을 눌러 주세요.", 256);
 
     g_set.sensitivity = 5;
-    g_set.deadband = 35;
+    g_set.deadband = 8;
     g_set.invertX = FALSE;
     g_set.invertY = TRUE;
 

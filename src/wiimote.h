@@ -39,6 +39,7 @@ struct WmSnapshot {
     WCHAR device[128];
     BOOL  calibrated;
     BOOL  paused;
+    BOOL  pointer;     // B is held and the cursor is being driven
     int   reports;
     int   accelX;      // raw 0..1023 (0 when no data)
     int   accelY;
