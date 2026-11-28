@@ -43,9 +43,9 @@ using namespace Gdiplus;
 // ---------------------------------------------------------------- palette
 
 static const Color kBg        (255,  15,  17,  21);
-static const Color kCard      (255,  24,  27,  33);
-static const Color kInner     (255,  19,  22,  27);
-static const Color kBorder    (255,  38,  43,  51);
+static const Color kCard      (255,  28,  32,  39);
+static const Color kInner     (255,  20,  23,  29);
+static const Color kBorder    (255,  46,  52,  62);
 static const Color kText      (255, 236, 239, 244);
 static const Color kSub       (255, 148, 157, 172);
 static const Color kDim       (255, 104, 113, 128);
@@ -503,7 +503,7 @@ static void DrawButton(Graphics& g, const RectF& r, const WCHAR* label, BOOL pri
                        BOOL hover, BOOL down, BOOL disabled)
 {
     Color bg;
-    if (disabled)          bg = Color(255, 40, 44, 52);
+    if (disabled)          bg = Color(255, 44, 48, 57);
     else if (primary)      bg = down ? Color(255, 86, 116, 230)
                                       : (hover ? Color(255, 122, 152, 255) : kAccent);
     else                   bg = down ? Color(255, 30, 34, 42)
@@ -512,7 +512,7 @@ static void DrawButton(Graphics& g, const RectF& r, const WCHAR* label, BOOL pri
     FillRound(g, r, S(12), bg);
     if (!primary) StrokeRound(g, r, S(12), kBorder, 1.0f);
 
-    Color tc = disabled ? kDim : (primary ? Color(255, 12, 16, 28) : kText);
+    Color tc = disabled ? Color(255, 146, 154, 168) : (primary ? Color(255, 12, 16, 28) : kText);
     Txt(g, label, r, F.btn, tc, AL_CENTER, FALSE, TRUE);
 }
 
