@@ -8,7 +8,7 @@ setlocal
 if not exist build mkdir build
 
 echo [1/3] compiling resources...
-rc /nologo /fo build\app.res res\app.rc
+rc /nologo /i res /fo build\app.res res\app.rc
 if errorlevel 1 goto :fail
 
 echo [2/3] compiling sources...

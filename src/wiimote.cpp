@@ -41,17 +41,17 @@ static const GUID kHidServiceUuid =
     { 0x00001124, 0x0000, 0x1000, { 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB } };
 
 // core button bits (little endian word from report 0x30/0x31)
-#define WB_LEFT   0x0001
-#define WB_RIGHT  0x0002
-#define WB_DOWN   0x0004
-#define WB_UP     0x0008
-#define WB_PLUS   0x0010
-#define WB_TWO    0x0100
-#define WB_ONE    0x0200
-#define WB_B      0x0400
-#define WB_A      0x0800
-#define WB_MINUS  0x1000
-#define WB_HOME   0x8000
+#define WBTN_LEFT   0x0001
+#define WBTN_RIGHT  0x0002
+#define WBTN_DOWN   0x0004
+#define WBTN_UP     0x0008
+#define WBTN_PLUS   0x0010
+#define WBTN_TWO    0x0100
+#define WBTN_ONE    0x0200
+#define WBTN_B      0x0400
+#define WBTN_A      0x0800
+#define WBTN_MINUS  0x1000
+#define WBTN_HOME   0x8000
 
 // ---------------------------------------------------------------- state
 
@@ -396,7 +396,7 @@ static void ProcessReport(MouseState* m, const BYTE* b, DWORD n, int* reportCoun
     }
 
     // Home: take the current attitude as the new zero point.
-    if ((buttons & WB_HOME) && !(m->prevButtons & WB_HOME)) {
+    if ((buttons & WBTN_HOME) && !(m->prevButtons & WBTN_HOME)) {
         m->offX = m->sx;
         m->offY = m->sy;
         m->calibrated = TRUE;
@@ -405,7 +405,7 @@ static void ProcessReport(MouseState* m, const BYTE* b, DWORD n, int* reportCoun
         PublishCalibrated(TRUE);
     }
     // 1: back to the factory zero point.
-    if ((buttons & WB_ONE) && !(m->prevButtons & WB_ONE)) {
+    if ((buttons & WBTN_ONE) && !(m->prevButtons & WBTN_ONE)) {
         m->offX = 512.0f;
         m->offY = 512.0f;
         m->calibrated = FALSE;
@@ -414,7 +414,7 @@ static void ProcessReport(MouseState* m, const BYTE* b, DWORD n, int* reportCoun
         PublishCalibrated(FALSE);
     }
     // Minus: pause / resume (handled by the UI through the snapshot).
-    if ((buttons & WB_MINUS) && !(m->prevButtons & WB_MINUS)) {
+    if ((buttons & WBTN_MINUS) && !(m->prevButtons & WBTN_MINUS)) {
         WmSetPaused(WmIsPaused() ? FALSE : TRUE);
     }
 
@@ -425,15 +425,15 @@ static void ProcessReport(MouseState* m, const BYTE* b, DWORD n, int* reportCoun
 
     // A -> left click (holding keeps it down, so drag works)
     {
-        BOOL now = (buttons & WB_A) != 0;
-        BOOL was = (m->prevButtons & WB_A) != 0;
+        BOOL now = (buttons & WBTN_A) != 0;
+        BOOL was = (m->prevButtons & WBTN_A) != 0;
         if (now && !was) SendMouseFlags(MOUSEEVENTF_LEFTDOWN);
         if (!now && was) SendMouseFlags(MOUSEEVENTF_LEFTUP);
     }
     // Plus -> right click
     {
-        BOOL now = (buttons & WB_PLUS) != 0;
-        BOOL was = (m->prevButtons & WB_PLUS) != 0;
+        BOOL now = (buttons & WBTN_PLUS) != 0;
+        BOOL was = (m->prevButtons & WBTN_PLUS) != 0;
         if (now && !was) SendMouseFlags(MOUSEEVENTF_RIGHTDOWN);
         if (!now && was) SendMouseFlags(MOUSEEVENTF_RIGHTUP);
     }
@@ -441,12 +441,12 @@ static void ProcessReport(MouseState* m, const BYTE* b, DWORD n, int* reportCoun
     {
         DWORD now = GetTickCount();
         if (now - m->lastWheel >= 90) {
-            if (buttons & WB_UP)        { SendWheel(WHEEL_DELTA);     m->lastWheel = now; }
-            else if (buttons & WB_DOWN) { SendWheel(-WHEEL_DELTA);     m->lastWheel = now; }
+            if (buttons & WBTN_UP)        { SendWheel(WHEEL_DELTA);     m->lastWheel = now; }
+            else if (buttons & WBTN_DOWN) { SendWheel(-WHEEL_DELTA);     m->lastWheel = now; }
         }
     }
     // B held -> move the cursor with the tilt
-    if (buttons & WB_B) {
+    if (buttons & WBTN_B) {
         WmSettings s = SettingsCopy();
         float gain = 0.04f * (float)s.sensitivity;
         float dead = (float)s.deadband;

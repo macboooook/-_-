@@ -855,6 +855,16 @@ static HICON AppIcon(void)
 {
     HICON ic = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
     if (!ic) ic = LoadIconW(g_inst, MAKEINTRESOURCEW(IDI_APP));
+    if (!ic) {
+        // No resource (e.g. a build without the .rc step): use app.ico next to the exe.
+        WCHAR exe[MAX_PATH] = L"";
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        std::wstring path(exe);
+        size_t slash = path.find_last_of(L'\\');
+        if (slash != std::wstring::npos) path = path.substr(0, slash + 1);
+        path += L"app.ico";
+        ic = (HICON)LoadImageW(NULL, path.c_str(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
+    }
     if (!ic) ic = LoadIconW(NULL, IDI_APPLICATION);
     return ic;
 }
@@ -1276,8 +1286,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
     }
     BuildLayout();
 
-    RefreshSnapshot();
     WmStart(hwnd);
+    ApplySettings();
+    RefreshSnapshot();
     TrayAdd();
 
     g_timer = SetTimer(hwnd, 1, 60, NULL);
@@ -1309,3 +1320,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
     if (once) CloseHandle(once);
     return 0;
 }
+
+#ifdef __MINGW32__
+// mingw-w64 links a GUI subsystem binary against WinMainCRTStartup, which looks
+// for the ANSI WinMain. MSVC (the official build) uses wWinMain directly.
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int show)
+{
+    (void)cmdLine;
+    return wWinMain(hInst, hPrev, GetCommandLineW(), show);
+}
+#endif

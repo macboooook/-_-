@@ -15,6 +15,11 @@ if(MSVC)
     add_compile_options(/EHsc /W3 /utf-8 /DUNICODE /D_UNICODE)
 endif()
 
+# rc.exe resolves the .ico relative to the working directory; give it a stable path.
+if(MSVC)
+    set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} /i\"${CMAKE_CURRENT_SOURCE_DIR}/res\"")
+endif()
+
 add_executable(WiimoteAirMouse WIN32
     src/main.cpp
     src/wiimote.cpp
