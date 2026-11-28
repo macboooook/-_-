@@ -501,6 +501,8 @@ static void RunMouseLoop(HidDevice* dev)
 
     std::vector<BYTE> buf(dev->inLen + 16, 0);
     DWORD timeouts = 0;
+    DWORD connectedAt = GetTickCount();
+    int   rewrites = 0;
     BOOL  wasPaused = FALSE;
 
     while (!IsQuit()) {
@@ -525,6 +527,25 @@ static void RunMouseLoop(HidDevice* dev)
                 WaitForSingleObject(ov.hEvent, 250);
                 GetOverlappedResult(dev->h, &ov, &got, TRUE);
                 got = 0;
+
+                if (reports == 0) {
+                    // The handle is open but the remote is not reporting yet:
+                    // re-send the mode / LED reports a couple of times before giving up.
+                    DWORD elapsed = GetTickCount() - connectedAt;
+                    if (rewrites < 3 && elapsed > 1200 * (DWORD)(rewrites + 1)) {
+                        BYTE p1[2] = { 0x00, 0x31 };
+                        WriteOutputReport(dev->h, dev->outLen, 0x12, p1, 2);
+                        BYTE p2[1] = { 0x10 };
+                        WriteOutputReport(dev->h, dev->outLen, 0x11, p2, 1);
+                        ++rewrites;
+                    }
+                    if (elapsed > 9000) {
+                        Publish(WMS_ERROR, L"리모컨은 잡혔지만 리포트가 오지 않습니다. Dolphin 같은 다른 프로그램이 리모컨을 쓰고 있지 않은지 확인해 주세요.");
+                        break;
+                    }
+                    continue;
+                }
+
                 if (++timeouts > 24) break;       // ~6 s without a single report
                 continue;
             }
