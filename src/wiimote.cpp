@@ -728,6 +728,7 @@ static DWORD WINAPI EngineProc(LPVOID param)
     (void)param;
 
     BOOL first = TRUE;
+    BOOL hasRemembered = FALSE;
     DWORD lastRemembered = 0;
 
     while (!IsQuit()) {
@@ -745,11 +746,17 @@ static DWORD WINAPI EngineProc(LPVOID param)
         // 2) first run: look for a paired remote without inquiry, then scan once
         if (first) {
             first = FALSE;
-            if (AnyRememberedWiimote()) {
+            hasRemembered = AnyRememberedWiimote();
+            if (hasRemembered) {
                 Publish(WMS_CONNECTING, L"등록된 리모컨에 연결하는 중... 리모컨의 A 버튼을 눌러 주세요.");
                 TryConnectRemembered();
             } else {
-                if (PairFlow(TRUE)) { WaitWake(400); continue; }
+                if (PairFlow(TRUE)) {
+                    hasRemembered = TRUE;
+                    lastRemembered = GetTickCount();
+                    WaitWake(400);
+                    continue;
+                }
                 Publish(WMS_IDLE, L"리모컨을 찾지 못했습니다. 빨간 SYNC 버튼을 누른 뒤 [리모컨 찾기 및 페어링]을 눌러 주세요.");
             }
             continue;
@@ -758,14 +765,19 @@ static DWORD WINAPI EngineProc(LPVOID param)
         // 3) manual scan requested from the UI
         if (TakeScan()) {
             Publish(WMS_SCANNING, L"Wii 리모컨 찾는 중...");
-            if (PairFlow(TRUE)) { WaitWake(300); continue; }
+            if (PairFlow(TRUE)) {
+                hasRemembered = TRUE;
+                lastRemembered = GetTickCount();
+                WaitWake(300);
+                continue;
+            }
             Publish(WMS_IDLE, L"리모컨을 찾지 못했습니다. 빨간 SYNC 버튼을 누른 뒤 다시 시도해 주세요.");
             continue;
         }
 
         // 4) idle: keep nudging the remembered remote every couple of seconds
         DWORD now = GetTickCount();
-        if (now - lastRemembered > 2000) {
+        if (hasRemembered && now - lastRemembered > 2500) {
             lastRemembered = now;
             if (TryConnectRemembered()) {
                 Publish(WMS_CONNECTING, L"등록된 리모컨에 연결하는 중... 리모컨의 A 버튼을 눌러 주세요.");

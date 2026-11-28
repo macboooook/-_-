@@ -1145,6 +1145,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_CLOSE:
         if (!g_exiting) {
+            if (!g_trayAdded) {          // no tray icon -> closing would strand the app
+                DoExit(hwnd);
+                return 0;
+            }
             ShowWindow(hwnd, SW_HIDE);
             if (!g_trayHintShown) {
                 g_trayHintShown = TRUE;
