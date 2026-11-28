@@ -1,0 +1,815 @@
+// WiimoteAirMouse - engine implementation
+//
+//  1) Bluetooth: find "Nintendo RVL-CNT-01" (inquiry + remembered list),
+//     authenticate with the raw 6-byte MAC PIN via BluetoothRegisterForAuthenticationEx /
+//     BluetoothSendAuthenticationResponseEx, then enable the HID service.
+//  2) HID: open the 0x057E:0x0306 / 0x0330 device, switch it to reporting mode 0x31
+//     and turn LED 1 on.
+//  3) Mouse: parse the accelerometer, emit SendInput events.
+//
+// Only Windows system libraries are used (bthprops, hid, setupapi, user32).
+
+#include "wiimote.h"
+
+#include <bluetoothapis.h>
+#include <bthdef.h>
+#include <bthsdpdef.h>
+#include <setupapi.h>
+#include <hidsdi.h>
+#include <hidpi.h>
+
+#include <stdio.h>
+#include <stdarg.h>
+#include <wchar.h>
+#include <vector>
+
+#pragma comment(lib, "bthprops.lib")
+#pragma comment(lib, "hid.lib")
+#pragma comment(lib, "setupapi.lib")
+#pragma comment(lib, "user32.lib")
+
+// ---------------------------------------------------------------- constants
+
+#define WIIMOTE_VID      0x057E
+#define WIIMOTE_PID      0x0306   // RVL-CNT-01
+#define WIIMOTE_PID_TR   0x0330   // RVL-CNT-01-TR
+#define WIIMOTE_NAME     L"RVL-CNT-01"
+#define WIIMOTE_MAX_SCAN 3        // inquiry rounds per manual scan
+
+// 00001124-0000-1000-8000-00805F9B34FB (HID service class)
+static const GUID kHidServiceUuid =
+    { 0x00001124, 0x0000, 0x1000, { 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB } };
+
+// core button bits (little endian word from report 0x30/0x31)
+#define WB_LEFT   0x0001
+#define WB_RIGHT  0x0002
+#define WB_DOWN   0x0004
+#define WB_UP     0x0008
+#define WB_PLUS   0x0010
+#define WB_TWO    0x0100
+#define WB_ONE    0x0200
+#define WB_B      0x0400
+#define WB_A      0x0800
+#define WB_MINUS  0x1000
+#define WB_HOME   0x8000
+
+// ---------------------------------------------------------------- state
+
+static CRITICAL_SECTION g_cs;
+static WmSnapshot       g_snap;
+static WmSettings       g_set;
+static HWND             g_notify;
+static HANDLE           g_thread;
+static HANDLE           g_wake;
+static volatile LONG    g_quit;
+static volatile LONG    g_scan;
+static volatile LONG    g_paused;
+
+static HANDLE g_authRadio = NULL;   // radio handle valid during pairing (for the callback)
+
+static BOOL IsQuit(void)  { return InterlockedCompareExchange(&g_quit, 0, 0) != 0; }
+static BOOL TakeScan(void){ return InterlockedExchange(&g_scan, 0) != 0; }
+
+static void WaitWake(DWORD ms)
+{
+    if (g_wake) WaitForSingleObject(g_wake, ms);
+    else Sleep(ms);
+}
+
+// ---------------------------------------------------------------- snapshot / settings
+
+static void PublishV(int status, const WCHAR* fmt, va_list ap)
+{
+    EnterCriticalSection(&g_cs);
+    g_snap.status = status;
+    if (fmt) vswprintf_s(g_snap.detail, 256, fmt, ap);
+    g_snap.paused = g_paused ? TRUE : FALSE;
+    HWND n = g_notify;
+    LeaveCriticalSection(&g_cs);
+    if (n) PostMessageW(n, WM_APP_ENGINE, 0, 0);
+}
+
+static void Publish(int status, const WCHAR* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    PublishV(status, fmt, ap);
+    va_end(ap);
+}
+
+static void PublishCalibrated(BOOL on)
+{
+    EnterCriticalSection(&g_cs);
+    g_snap.calibrated = on;
+    HWND n = g_notify;
+    LeaveCriticalSection(&g_cs);
+    if (n) PostMessageW(n, WM_APP_ENGINE, 0, 0);
+}
+
+static void SetDeviceName(const WCHAR* name)
+{
+    EnterCriticalSection(&g_cs);
+    lstrcpynW(g_snap.device, name ? name : L"", 128);
+    HWND n = g_notify;
+    LeaveCriticalSection(&g_cs);
+    if (n) PostMessageW(n, WM_APP_ENGINE, 0, 0);
+}
+
+static void SetLiveAccel(int x, int y, int z, int reports)
+{
+    EnterCriticalSection(&g_cs);
+    g_snap.accelX = x;
+    g_snap.accelY = y;
+    g_snap.accelZ = z;
+    g_snap.reports = reports;
+    LeaveCriticalSection(&g_cs);
+}
+
+void WmSetSettings(const WmSettings* s)
+{
+    if (!s) return;
+    EnterCriticalSection(&g_cs);
+    g_set = *s;
+    if (g_set.sensitivity < 1)  g_set.sensitivity = 1;
+    if (g_set.sensitivity > 10) g_set.sensitivity = 10;
+    if (g_set.deadband < 0)     g_set.deadband = 0;
+    if (g_set.deadband > 100)   g_set.deadband = 100;
+    LeaveCriticalSection(&g_cs);
+}
+
+WmSettings WmGetSettings(void)
+{
+    WmSettings s;
+    EnterCriticalSection(&g_cs);
+    s = g_set;
+    LeaveCriticalSection(&g_cs);
+    return s;
+}
+
+static WmSettings SettingsCopy(void) { return WmGetSettings(); }
+
+BOOL WmSnapshotNow(WmSnapshot* out)
+{
+    if (!out) return FALSE;
+    EnterCriticalSection(&g_cs);
+    *out = g_snap;
+    LeaveCriticalSection(&g_cs);
+    out->paused = g_paused ? TRUE : FALSE;
+    return TRUE;
+}
+
+BOOL WmIsPaused(void) { return g_paused ? TRUE : FALSE; }
+
+void WmSetPaused(BOOL paused)
+{
+    InterlockedExchange(&g_paused, paused ? 1 : 0);
+    EnterCriticalSection(&g_cs);
+    g_snap.paused = paused ? TRUE : FALSE;
+    if (paused) {
+        if (g_snap.status == WMS_ACTIVE) g_snap.status = WMS_PAUSED;
+    } else {
+        if (g_snap.status == WMS_PAUSED) g_snap.status = WMS_ACTIVE;
+    }
+    HWND n = g_notify;
+    LeaveCriticalSection(&g_cs);
+    if (n) PostMessageW(n, WM_APP_ENGINE, 0, 0);
+    if (g_wake) SetEvent(g_wake);
+}
+
+void WmScanNow(void)
+{
+    InterlockedExchange(&g_scan, 1);
+    if (g_wake) SetEvent(g_wake);
+}
+
+// ---------------------------------------------------------------- helpers
+
+static BOOL IsWiimoteName(const WCHAR* name)
+{
+    if (!name || !name[0]) return FALSE;
+    return wcsstr(name, WIIMOTE_NAME) != NULL;
+}
+
+// ---------------------------------------------------------------- input injection
+
+static void SendMouseMove(int dx, int dy)
+{
+    INPUT in;
+    ZeroMemory(&in, sizeof(in));
+    in.type = INPUT_MOUSE;
+    in.mi.dx = dx;
+    in.mi.dy = dy;
+    in.mi.dwFlags = MOUSEEVENTF_MOVE;
+    SendInput(1, &in, sizeof(in));
+}
+
+static void SendMouseFlags(DWORD flags)
+{
+    INPUT in;
+    ZeroMemory(&in, sizeof(in));
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = flags;
+    SendInput(1, &in, sizeof(in));
+}
+
+static void SendWheel(int delta)
+{
+    INPUT in;
+    ZeroMemory(&in, sizeof(in));
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+    in.mi.mouseData = (DWORD)delta;
+    SendInput(1, &in, sizeof(in));
+}
+
+// ---------------------------------------------------------------- HID device
+
+struct HidDevice {
+    HANDLE h;
+    ULONG  inLen;
+    ULONG  outLen;
+    WCHAR  name[128];
+};
+
+static BOOL QueryHidCaps(HANDLE h, ULONG* inLen, ULONG* outLen)
+{
+    *inLen = 22;
+    *outLen = 22;
+
+    PHIDP_PREPARSED_DATA pp = NULL;
+    if (!HidD_GetPreparsedData(h, &pp) || !pp) return FALSE;
+
+    HIDP_CAPS caps;
+    ZeroMemory(&caps, sizeof(caps));
+    if (HidP_GetCaps(pp, &caps) == HIDP_STATUS_SUCCESS) {
+        if (caps.InputReportByteLength  > 1) *inLen  = caps.InputReportByteLength;
+        if (caps.OutputReportByteLength > 1) *outLen = caps.OutputReportByteLength;
+    }
+    HidD_FreePreparsedData(pp);
+    return TRUE;
+}
+
+// Open the first 0x057E:0x0306 / 0x0330 HID interface.
+static BOOL OpenWiimoteHid(HidDevice* dev)
+{
+    ZeroMemory(dev, sizeof(*dev));
+    dev->h = INVALID_HANDLE_VALUE;
+
+    GUID hidGuid;
+    HidD_GetHidGuid(&hidGuid);
+
+    HDEVINFO set = SetupDiGetClassDevsW(&hidGuid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) return FALSE;
+
+    BOOL found = FALSE;
+    SP_DEVICE_INTERFACE_DATA did;
+    ZeroMemory(&did, sizeof(did));
+    did.cbSize = sizeof(did);
+
+    for (DWORD i = 0; !found && SetupDiEnumDeviceInterfaces(set, NULL, &hidGuid, i, &did); ++i) {
+        DWORD needed = 0;
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &did, NULL, 0, &needed, NULL)) {
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed == 0) continue;
+        }
+        if (needed == 0) continue;
+
+        std::vector<BYTE> raw(needed);
+        PSP_DEVICE_INTERFACE_DETAIL_DATA_W detail = (PSP_DEVICE_INTERFACE_DETAIL_DATA_W)&raw[0];
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &did, detail, needed, NULL, NULL)) continue;
+        if (!detail->DevicePath[0]) continue;
+
+        HANDLE h = CreateFileW(detail->DevicePath,
+                               GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;
+
+        HIDD_ATTRIBUTES attrs;
+        ZeroMemory(&attrs, sizeof(attrs));
+        attrs.Size = sizeof(attrs);
+        BOOL isWii = HidD_GetAttributes(h, &attrs) &&
+                     attrs.VendorID == WIIMOTE_VID &&
+                     (attrs.ProductID == WIIMOTE_PID || attrs.ProductID == WIIMOTE_PID_TR);
+        if (!isWii) { CloseHandle(h); continue; }
+
+        if (!QueryHidCaps(h, &dev->inLen, &dev->outLen)) {
+            dev->inLen = 22;
+            dev->outLen = 22;
+        }
+        if (dev->inLen < 8) dev->inLen = 22;
+
+        WCHAR product[128];
+        ZeroMemory(product, sizeof(product));
+        if (!HidD_GetProductString(h, product, sizeof(product)) || !product[0])
+            lstrcpynW(product, L"Nintendo RVL-CNT-01", 128);
+        lstrcpynW(dev->name, product, 128);
+
+        dev->h = h;
+        found = TRUE;
+    }
+
+    SetupDiDestroyDeviceInfoList(set);
+    if (!found) return FALSE;
+
+    SetDeviceName(dev->name);
+    return TRUE;
+}
+
+// HID output report. WriteFile is the interrupt-out path the Wiimote expects;
+// HidD_SetOutputReport (control transfer) is kept as a fallback.
+static BOOL WriteOutputReport(HANDLE h, ULONG outLen, BYTE reportId, const BYTE* payload, int payloadLen)
+{
+    ULONG len = (ULONG)(payloadLen + 1);
+    if (outLen > len) len = outLen;
+    if (len < 2) len = 2;
+
+    std::vector<BYTE> buf(len, 0);
+    buf[0] = reportId;
+    for (int i = 0; i < payloadLen && (i + 1) < (int)len; ++i) buf[i + 1] = payload[i];
+
+    OVERLAPPED ov;
+    ZeroMemory(&ov, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (ov.hEvent) {
+        DWORD written = 0;
+        BOOL ok = WriteFile(h, &buf[0], len, NULL, &ov);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                if (WaitForSingleObject(ov.hEvent, 1000) == WAIT_OBJECT_0)
+                    ok = GetOverlappedResult(h, &ov, &written, FALSE);
+                else {
+                    CancelIo(h);
+                    ok = FALSE;
+                }
+            } else {
+                ok = FALSE;
+            }
+        }
+        CloseHandle(ov.hEvent);
+        if (ok) return TRUE;
+    }
+
+    return HidD_SetOutputReport(h, &buf[0], len);
+}
+
+// ---------------------------------------------------------------- mouse engine
+
+struct MouseState {
+    float offX, offY;
+    float accX, accY;
+    float sx, sy;
+    BOOL  smoothInit;
+    BOOL  calibrated;
+    WORD  prevButtons;
+    DWORD lastWheel;
+};
+
+static float Deadband(float v, float d)
+{
+    if (v >  d) return v - d;
+    if (v < -d) return v + d;
+    return 0.0f;
+}
+
+static void ProcessReport(MouseState* m, const BYTE* b, DWORD n, int* reportCount)
+{
+    if (n < 7 || b[0] != 0x31) return;
+
+    WORD buttons = (WORD)(b[1] | (b[2] << 8));
+
+    unsigned short ax = (unsigned short)(b[3] | (((unsigned)b[6] & 0x03) << 8));
+    unsigned short ay = (unsigned short)(b[4] | ((((unsigned)b[6] >> 2) & 0x03) << 8));
+    unsigned short az = (unsigned short)(b[5] | ((((unsigned)b[6] >> 4) & 0x03) << 8));
+
+    ++(*reportCount);
+    SetLiveAccel((int)ax, (int)ay, (int)az, *reportCount);
+
+    if (!m->smoothInit) {
+        m->sx = (float)ax;
+        m->sy = (float)ay;
+        m->smoothInit = TRUE;
+    } else {
+        m->sx = m->sx * 0.65f + (float)ax * 0.35f;
+        m->sy = m->sy * 0.65f + (float)ay * 0.35f;
+    }
+
+    // Home: take the current attitude as the new zero point.
+    if ((buttons & WB_HOME) && !(m->prevButtons & WB_HOME)) {
+        m->offX = m->sx;
+        m->offY = m->sy;
+        m->calibrated = TRUE;
+        m->accX = 0.0f;
+        m->accY = 0.0f;
+        PublishCalibrated(TRUE);
+    }
+    // 1: back to the factory zero point.
+    if ((buttons & WB_ONE) && !(m->prevButtons & WB_ONE)) {
+        m->offX = 512.0f;
+        m->offY = 512.0f;
+        m->calibrated = FALSE;
+        m->accX = 0.0f;
+        m->accY = 0.0f;
+        PublishCalibrated(FALSE);
+    }
+    // Minus: pause / resume (handled by the UI through the snapshot).
+    if ((buttons & WB_MINUS) && !(m->prevButtons & WB_MINUS)) {
+        WmSetPaused(WmIsPaused() ? FALSE : TRUE);
+    }
+
+    if (WmIsPaused()) {
+        m->prevButtons = buttons;
+        return;
+    }
+
+    // A -> left click (holding keeps it down, so drag works)
+    {
+        BOOL now = (buttons & WB_A) != 0;
+        BOOL was = (m->prevButtons & WB_A) != 0;
+        if (now && !was) SendMouseFlags(MOUSEEVENTF_LEFTDOWN);
+        if (!now && was) SendMouseFlags(MOUSEEVENTF_LEFTUP);
+    }
+    // Plus -> right click
+    {
+        BOOL now = (buttons & WB_PLUS) != 0;
+        BOOL was = (m->prevButtons & WB_PLUS) != 0;
+        if (now && !was) SendMouseFlags(MOUSEEVENTF_RIGHTDOWN);
+        if (!now && was) SendMouseFlags(MOUSEEVENTF_RIGHTUP);
+    }
+    // D-pad up / down -> wheel, repeated while held
+    {
+        DWORD now = GetTickCount();
+        if (now - m->lastWheel >= 90) {
+            if (buttons & WB_UP)        { SendWheel(WHEEL_DELTA);     m->lastWheel = now; }
+            else if (buttons & WB_DOWN) { SendWheel(-WHEEL_DELTA);     m->lastWheel = now; }
+        }
+    }
+    // B held -> move the cursor with the tilt
+    if (buttons & WB_B) {
+        WmSettings s = SettingsCopy();
+        float gain = 0.04f * (float)s.sensitivity;
+        float dead = (float)s.deadband;
+
+        float dx = m->sx - m->offX;
+        float dy = m->sy - m->offY;
+        if (s.invertX) dx = -dx;
+        if (s.invertY) dy = -dy;
+
+        dx = Deadband(dx, dead);
+        dy = Deadband(dy, dead);
+
+        if (dx >  350.0f) dx =  350.0f;
+        if (dx < -350.0f) dx = -350.0f;
+        if (dy >  350.0f) dy =  350.0f;
+        if (dy < -350.0f) dy = -350.0f;
+
+        m->accX += dx * gain;
+        m->accY += dy * gain;
+
+        int mx = (int)m->accX;
+        int my = (int)m->accY;
+        m->accX -= (float)mx;
+        m->accY -= (float)my;
+
+        if (mx != 0 || my != 0) SendMouseMove(mx, my);
+    }
+
+    m->prevButtons = buttons;
+}
+
+static void RunMouseLoop(HidDevice* dev)
+{
+    MouseState m;
+    ZeroMemory(&m, sizeof(m));
+    m.offX = 512.0f;
+    m.offY = 512.0f;
+    m.lastWheel = GetTickCount();
+    int reports = 0;
+
+    { BYTE p[2] = { 0x00, 0x31 }; WriteOutputReport(dev->h, dev->outLen, 0x12, p, 2); }
+    { BYTE p[1] = { 0x10 };       WriteOutputReport(dev->h, dev->outLen, 0x11, p, 1); }
+
+    Publish(g_paused ? WMS_PAUSED : WMS_ACTIVE,
+            g_paused ? L"일시정지 상태입니다. 재개하면 다시 커서가 움직입니다."
+                     : L"B 버튼을 누른 채 리모컨을 기울이면 커서가 움직입니다.");
+
+    OVERLAPPED ov;
+    ZeroMemory(&ov, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) return;
+
+    std::vector<BYTE> buf(dev->inLen + 16, 0);
+    DWORD timeouts = 0;
+    BOOL  wasPaused = FALSE;
+
+    while (!IsQuit()) {
+        if (WmIsPaused() != wasPaused) {
+            wasPaused = WmIsPaused();
+            Publish(wasPaused ? WMS_PAUSED : WMS_ACTIVE,
+                    wasPaused ? L"일시정지 상태입니다. 재개하면 다시 커서가 움직입니다."
+                              : L"B 버튼을 누른 채 리모컨을 기울이면 커서가 움직입니다.");
+        }
+
+        DWORD got = 0;
+        ResetEvent(ov.hEvent);
+
+        BOOL ok = ReadFile(dev->h, &buf[0], dev->inLen, NULL, &ov);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) break;   // device gone
+
+            DWORD wait = WaitForSingleObject(ov.hEvent, 250);
+            if (wait != WAIT_OBJECT_0) {
+                CancelIo(dev->h);
+                WaitForSingleObject(ov.hEvent, 250);
+                GetOverlappedResult(dev->h, &ov, &got, TRUE);
+                got = 0;
+                if (++timeouts > 24) break;       // ~6 s without a single report
+                continue;
+            }
+            if (!GetOverlappedResult(dev->h, &ov, &got, FALSE)) break;
+        } else {
+            got = (DWORD)ov.InternalHigh;
+        }
+
+        timeouts = 0;
+        if (got > 0) ProcessReport(&m, &buf[0], got, &reports);
+    }
+
+    CloseHandle(ov.hEvent);
+}
+
+// ---------------------------------------------------------------- Bluetooth
+
+static BOOL CALLBACK AuthCallback(LPVOID pvParam, PBLUETOOTH_AUTHENTICATION_CALLBACK_PARAMS p)
+{
+    (void)pvParam;
+    if (!p) return TRUE;
+
+    // The Wiimote PIN is its own BD_ADDR in little endian order, which is exactly
+    // what BLUETOOTH_ADDRESS.rgBytes already holds (0 <-> last octet of the printed MAC).
+    BLUETOOTH_AUTHENTICATE_RESPONSE resp;
+    ZeroMemory(&resp, sizeof(resp));
+    resp.bthAddressRemote = p->deviceInfo.Address;
+    resp.authMethod = BLUETOOTH_AUTHENTICATION_METHOD_LEGACY;
+    for (int i = 0; i < 6; ++i)
+        resp.pinInfo.pin[i] = p->deviceInfo.Address.rgBytes[i];
+    resp.pinInfo.pinLength = 6;
+    resp.negativeResponse = 0;
+
+    BluetoothSendAuthenticationResponseEx(g_authRadio, &resp);
+    return TRUE;
+}
+
+static HANDLE OpenRadio(void)
+{
+    BLUETOOTH_FIND_RADIO_PARAMS params;
+    params.dwSize = sizeof(params);
+
+    HANDLE radio = NULL;
+    HBLUETOOTH_RADIO_FIND find = BluetoothFindFirstRadio(&params, &radio);
+    if (!find) return NULL;
+
+    BluetoothFindRadioClose(find);   // the radio handle itself stays valid
+    return radio;
+}
+
+static BOOL FindWiimote(HANDLE radio, BOOL inquiry, BLUETOOTH_DEVICE_INFO* out)
+{
+    BLUETOOTH_DEVICE_SEARCH_PARAMS sp;
+    ZeroMemory(&sp, sizeof(sp));
+    sp.dwSize = sizeof(sp);
+    sp.fReturnAuthenticated = TRUE;
+    sp.fReturnRemembered = TRUE;
+    sp.fReturnUnknown = TRUE;
+    sp.fReturnConnected = TRUE;
+    sp.fIssueInquiry = inquiry ? TRUE : FALSE;
+    sp.cTimeoutMultiplier = (UCHAR)(inquiry ? 4 : 0);
+    sp.hRadio = radio;
+
+    BLUETOOTH_DEVICE_INFO di;
+    ZeroMemory(&di, sizeof(di));
+    di.dwSize = sizeof(di);
+
+    HBLUETOOTH_DEVICE_FIND find = BluetoothFindFirstDevice(&sp, &di);
+    if (!find) return FALSE;
+
+    BOOL found = FALSE;
+    do {
+        if (di.dwSize == 0) di.dwSize = sizeof(di);
+        if (IsWiimoteName(di.szName)) {
+            *out = di;
+            out->dwSize = sizeof(*out);
+            found = TRUE;
+            break;
+        }
+        di.dwSize = sizeof(di);
+    } while (BluetoothFindNextDevice(find, &di));
+
+    BluetoothFindDeviceClose(find);
+    return found;
+}
+
+static BOOL TryConnectRemembered(void)
+{
+    HANDLE radio = OpenRadio();
+    if (!radio) return FALSE;
+
+    BLUETOOTH_DEVICE_INFO di;
+    ZeroMemory(&di, sizeof(di));
+    di.dwSize = sizeof(di);
+
+    BOOL ok = FALSE;
+    if (FindWiimote(radio, FALSE, &di) && di.fAuthenticated) {
+        DWORD hr = BluetoothSetServiceState(radio, &di, &kHidServiceUuid, BLUETOOTH_SERVICE_ENABLE);
+        ok = (hr == ERROR_SUCCESS || hr == ERROR_SERVICE_ALREADY_RUNNING);
+    }
+    CloseHandle(radio);
+    return ok;
+}
+
+static BOOL AnyRememberedWiimote(void)
+{
+    HANDLE radio = OpenRadio();
+    if (!radio) return FALSE;
+    BLUETOOTH_DEVICE_INFO di;
+    ZeroMemory(&di, sizeof(di));
+    di.dwSize = sizeof(di);
+    BOOL found = FindWiimote(radio, FALSE, &di);
+    CloseHandle(radio);
+    return found;
+}
+
+static BOOL EnableHidService(HANDLE radio, BLUETOOTH_DEVICE_INFO* di)
+{
+    DWORD hr = BluetoothSetServiceState(radio, di, &kHidServiceUuid, BLUETOOTH_SERVICE_ENABLE);
+    return (hr == ERROR_SUCCESS || hr == ERROR_SERVICE_ALREADY_RUNNING);
+}
+
+// Scan (optionally with inquiry), authenticate and enable the HID service.
+static BOOL PairFlow(BOOL inquiry)
+{
+    HANDLE radio = OpenRadio();
+    if (!radio) {
+        Publish(WMS_ERROR, L"블루투스 어댑터를 찾을 수 없습니다. 어댑터가 켜져 있는지 확인해 주세요.");
+        return FALSE;
+    }
+
+    BLUETOOTH_DEVICE_INFO di;
+    ZeroMemory(&di, sizeof(di));
+    di.dwSize = sizeof(di);
+
+    BOOL found = FALSE;
+
+    if (!inquiry) {
+        found = FindWiimote(radio, FALSE, &di);
+    } else {
+        for (int round = 1; round <= WIIMOTE_MAX_SCAN && !found; ++round) {
+            if (IsQuit()) break;
+            Publish(WMS_SCANNING,
+                    L"Wii 리모컨 찾는 중... 리모컨 뒤 빨간 SYNC 버튼을 누르세요 (%d/%d)",
+                    round, WIIMOTE_MAX_SCAN);
+            found = FindWiimote(radio, TRUE, &di);
+        }
+    }
+
+    if (!found) {
+        CloseHandle(radio);
+        return FALSE;
+    }
+
+    SetDeviceName(di.szName[0] ? di.szName : L"Nintendo RVL-CNT-01");
+
+    if (!di.fAuthenticated) {
+        Publish(WMS_PAIRING, L"PIN 인증 중... 리모컨 MAC 6바이트를 자동으로 보냅니다.");
+
+        HBLUETOOTH_AUTHENTICATION_REGISTRATION reg = NULL;
+        g_authRadio = radio;
+
+        DWORD regErr = BluetoothRegisterForAuthenticationEx(&di, &reg, AuthCallback, NULL);
+        if (regErr == ERROR_SUCCESS) {
+            BluetoothAuthenticateDeviceEx(NULL, radio, &di, NULL, MITMProtectionNotRequired);
+
+            for (int i = 0; i < 60 && !IsQuit(); ++i) {   // up to 12 s
+                Sleep(200);
+                BLUETOOTH_DEVICE_INFO probe;
+                ZeroMemory(&probe, sizeof(probe));
+                probe.dwSize = sizeof(probe);
+                probe.Address = di.Address;
+                if (BluetoothGetDeviceInfo(radio, &probe) == ERROR_SUCCESS && probe.fAuthenticated) {
+                    di = probe;
+                    di.dwSize = sizeof(di);
+                    break;
+                }
+            }
+        }
+
+        if (reg) BluetoothUnregisterAuthentication(reg);
+        g_authRadio = NULL;
+    }
+
+    if (!di.fAuthenticated) {
+        CloseHandle(radio);
+        Publish(WMS_ERROR, L"PIN 인증에 실패했습니다. 리모컨의 SYNC 버튼을 다시 누르고 시도해 주세요.");
+        return FALSE;
+    }
+
+    Publish(WMS_PAIRING, L"HID 서비스 활성화 중...");
+    EnableHidService(radio, &di);
+    CloseHandle(radio);
+    return TRUE;
+}
+
+// ---------------------------------------------------------------- worker thread
+
+static DWORD WINAPI EngineProc(LPVOID param)
+{
+    (void)param;
+
+    BOOL first = TRUE;
+    DWORD lastRemembered = 0;
+
+    while (!IsQuit()) {
+        // 1) already connected / paired -> straight into air mouse mode
+        HidDevice dev;
+        if (OpenWiimoteHid(&dev)) {
+            Publish(WMS_CONNECTING, L"HID 리포트 모드로 전환 중...");
+            RunMouseLoop(&dev);
+            CloseHandle(dev.h);
+            if (IsQuit()) break;
+            Publish(WMS_DISCONNECTED, L"리모컨 연결이 끊겼습니다. 다시 연결하는 중...");
+            continue;
+        }
+
+        // 2) first run: look for a paired remote without inquiry, then scan once
+        if (first) {
+            first = FALSE;
+            if (AnyRememberedWiimote()) {
+                Publish(WMS_CONNECTING, L"등록된 리모컨에 연결하는 중... 리모컨의 A 버튼을 눌러 주세요.");
+                TryConnectRemembered();
+            } else {
+                if (PairFlow(TRUE)) { WaitWake(400); continue; }
+                Publish(WMS_IDLE, L"리모컨을 찾지 못했습니다. 빨간 SYNC 버튼을 누른 뒤 [리모컨 찾기 및 페어링]을 눌러 주세요.");
+            }
+            continue;
+        }
+
+        // 3) manual scan requested from the UI
+        if (TakeScan()) {
+            Publish(WMS_SCANNING, L"Wii 리모컨 찾는 중...");
+            if (PairFlow(TRUE)) { WaitWake(300); continue; }
+            Publish(WMS_IDLE, L"리모컨을 찾지 못했습니다. 빨간 SYNC 버튼을 누른 뒤 다시 시도해 주세요.");
+            continue;
+        }
+
+        // 4) idle: keep nudging the remembered remote every couple of seconds
+        DWORD now = GetTickCount();
+        if (now - lastRemembered > 2000) {
+            lastRemembered = now;
+            if (TryConnectRemembered()) {
+                Publish(WMS_CONNECTING, L"등록된 리모컨에 연결하는 중... 리모컨의 A 버튼을 눌러 주세요.");
+            }
+        }
+        WaitWake(500);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- lifecycle
+
+void WmStart(HWND notifyWnd)
+{
+    InitializeCriticalSection(&g_cs);
+
+    ZeroMemory(&g_snap, sizeof(g_snap));
+    g_snap.status = WMS_IDLE;
+    g_snap.calibrated = FALSE;
+    lstrcpynW(g_snap.detail, L"리모컨을 켜고 [리모컨 찾기 및 페어링]을 눌러 주세요.", 256);
+
+    g_set.sensitivity = 5;
+    g_set.deadband = 35;
+    g_set.invertX = FALSE;
+    g_set.invertY = TRUE;
+
+    g_notify = notifyWnd;
+    g_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_thread = CreateThread(NULL, 0, EngineProc, NULL, 0, NULL);
+}
+
+void WmStop(void)
+{
+    InterlockedExchange(&g_quit, 1);
+    if (g_wake) SetEvent(g_wake);
+    if (g_thread) {
+        WaitForSingleObject(g_thread, 6000);
+        CloseHandle(g_thread);
+        g_thread = NULL;
+    }
+    if (g_wake) {
+        CloseHandle(g_wake);
+        g_wake = NULL;
+    }
+    g_notify = NULL;
+    g_authRadio = NULL;
+}
