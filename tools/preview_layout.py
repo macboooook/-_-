@@ -90,10 +90,10 @@ def main():
     steps = [
         "리모컨 뒤쪽 건전지 커버를 열고, 가운데의 빨간 SYNC 버튼을 누릅니다.\n앞쪽 LED가 깜빡이면 준비가 끝난 상태입니다.",
         "위의 [리모컨 찾기 및 페어링] 버튼을 누르면 블루투스 스캔이 시작됩니다.\n(최대 3회, 약 15초 동안 리모컨을 찾습니다.)",
-        "리모컨이 잡히면 PIN 인증과 HID 연결이 자동으로 끝납니다.\nSYNC는 PC 어댑터 MAC, 1+2는 리모컨 MAC을 PIN으로 자동 전송합니다.",
+        "리모컨이 잡히면 PIN 없이 HID 서비스로 바로 연결됩니다.\n구형 RVL-CNT-01은 Dolphin처럼 무인증 직결, 실패할 때만 SYNC=PC 어댑터 MAC / 1+2=리모컨 MAC을 PIN으로 보냅니다.",
     ]
     note = ("Windows 설정의 [Bluetooth 장치 추가]로는 PIN 입력 단계에서 막힙니다. "
-            "이 앱은 raw 6바이트 PIN을 자동으로 보냅니다(PC 어댑터 MAC → 안 되면 리모컨 MAC).")
+            "이 앱은 PIN 없이 HID 서비스로 먼저 붙고, 안 될 때만 raw 6바이트 PIN(PC 어댑터 MAC → 리모컨 MAC)을 보냅니다.")
 
     innerW = W - PAD * 2 - 40
     stepW = innerW - 34
