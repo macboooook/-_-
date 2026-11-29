@@ -742,9 +742,11 @@ static BOOL FindWiimote(HANDLE radio, BOOL inquiry, BLUETOOTH_DEVICE_INFO* out)
     return found;
 }
 
-// Enable the HID service of an already-paired remote. BluetoothSetServiceState is
+// Enable the HID service of a remembered remote. BluetoothSetServiceState is
 // a heavy call for the Windows 11 HidBth driver, so this runs once at startup and
-// after a pairing only - never from the idle loop.
+// after a pairing only - never from the idle loop. An original RVL-CNT-01 that
+// connects through the no-authentication path stays unauthenticated in Windows'
+// list, so the service is raised for any remembered remote, authenticated or not.
 static BOOL TryConnectRemembered(void)
 {
     Radio r;
@@ -755,7 +757,7 @@ static BOOL TryConnectRemembered(void)
     di.dwSize = sizeof(di);
 
     BOOL ok = FALSE;
-    if (FindWiimote(r.radio, FALSE, &di) && di.fAuthenticated) {
+    if (FindWiimote(r.radio, FALSE, &di)) {
         DWORD hr = BluetoothSetServiceState(r.radio, &di, &kHidServiceUuid, BLUETOOTH_SERVICE_ENABLE);
         ok = (hr == ERROR_SUCCESS || hr == ERROR_SERVICE_ALREADY_RUNNING);
     }
