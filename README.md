@@ -68,7 +68,12 @@ Releases에 아직 빌드가 없다면 두 가지 방법이 있습니다.
 
 ## 처음 한 번: 페어링
 
-Wii 리모컨의 PIN은 `0000`·`1234` 같은 숫자가 아니라 **기기 블루투스 MAC 주소를 뒤집은 6바이트 raw 값**입니다. 그래서 Windows 설정 앱의 "Bluetooth 및 기타 장치 추가"에서는 PIN 입력 단계에서 막힙니다. 이 앱은 그 6바이트를 직접 보내기 때문에 마법사 없이 붙습니다.
+Wii 리모컨의 PIN은 `0000`·`1234` 같은 숫자가 아니라 **블루투스 MAC 주소를 뒤집은 6바이트 raw 값**입니다. 그래서 Windows 설정 앱의 "Bluetooth 및 기타 장치 추가"에서는 PIN 입력 단계에서 막힙니다. 이 앱은 그 6바이트를 직접 보냅니다.
+
+- **빨간 `SYNC` 버튼(본딩 페어링)** — PIN은 **PC 쪽 블루투스 어댑터의 MAC**입니다.
+- **`1` + `2` 버튼(임시 페어링)** — PIN은 **리모컨 자신의 MAC**입니다.
+
+그래서 앱은 **PC 어댑터 MAC을 1순위**로 보내고, 인증이 끝나지 않으면 **리모컨 MAC으로 한 번 더** 시도합니다. 어느 쪽도 통하지 않으면 상태 배너에 둘 다 거부됐다는 안내가 뜰니다.
 
 1. 리모컨 뒤쪽 **건전지 커버를 열고**, 가운데의 **빨간 `SYNC` 버튼**을 누릅니다. (앞쪽 LED가 깜빡이면 준비 완료)
 2. 앱에서 **`리모컨 찾기 및 페어링`** 을 누릅니다. (최대 3회, 약 15초 동안 리모컨을 찾습니다)
@@ -137,8 +142,8 @@ CI 정의는 [`ci/build.yml`](ci/build.yml) 에 있습니다. 이 파일을 `.gi
 
 - **자동 페어링** — `BluetoothFindFirstDevice`(`fReturnRemembered`, `fReturnUnknown`, `fIssueInquiry`, `cTimeoutMultiplier=4`)로 이름에 `RVL-CNT-01` 이 들어간 장치를 찾습니다. `!fAuthenticated` 이면 `BluetoothRegisterForAuthenticationEx` 로 콜백을 걸고 `BluetoothAuthenticateDeviceEx` 를 호출한 뒤, 콜백에서 `BLUETOOTH_AUTHENTICATE_RESPONSE`(`authMethod = LEGACY`, `pin[0..5]` = `BLUETOOTH_ADDRESS.rgBytes[0..5]`, `pinLength = 6`)를 `BluetoothSendAuthenticationResponseEx` 로 응답합니다. 이어 `BluetoothSetServiceState(..., HumanInterfaceDeviceServiceClass_UUID, BLUETOOTH_SERVICE_ENABLE)` 로 HID 서비스를 켭니다.
   - `BluetoothAuthenticateDevice` 의 `pszPasskey` 는 NUL 종료 문자열이라 MAC에 `0x00` 바이트가 있으면 잘립니다. 그래서 raw 6바이트를 보내는 `...Ex` 콜백 방식을 씁니다.
-  - 같은 이유로 `1` + `2` 임시 연결도 받아 줍니다. 이때 PIN은 리모컨이 아니라 **호스트 라디오의 MAC** 이라서, 리모컨 MAC으로 인증이 끝나지 않으면 `BluetoothGetRadioInfo` 로 라디오 주소를 받아 한 번 더 시도합니다.
-- **유령 장치 정리** — 수동 페어링을 시작할 때 연결돼 있지 않은 `RVL-CNT-01` 등록 정보를 `BluetoothRemoveDevice` 로 먼저 지웁니다. 예전에 실패한 기록이 남아 있으면 Windows가 그 유령과 다시 붙어 `Code 31`(드라이버 오류)을 반복하기 때문입니다. 인증에 실패한 장치도 그 자리에서 지우고, 재시도 전에 HID 서비스를 억지로 켜지 않습니다.
+  - 같은 이유로 `1` + `2` 임시 연결도 받아 줍니다. **PIN의 대상이 모드마다 반대**입니다 — 빨간 `SYNC`(본딩)는 **호스트(PC 블루투스 어댑터)의 MAC**, `1` + `2`(임시)는 **리모컨 자신의 MAC** 역순 6바이트입니다. 앱은 `BluetoothGetRadioInfo` 로 어댑터 주소를 먼저 확보해 **1순위**로 보내고, 인증이 끝나지 않으면 `BLUETOOTH_DEVICE_INFO.Address`(리모컨 MAC)로 **2순위** 시도합니다. 1차가 실패해도 인증 콜백 등록과 PIN은 두 시도 내내 유지되어, 리모컨이 늦게 PIN을 요청해도 응답합니다. (이전 버전은 순서가 반대여서 `SYNC` 로 잡을 때 리모컨이 거부하고 "PIN 인증 중"에서 멈추었습니다.)
+- **유령 장치 정리** — 수동 페어링을 시작할 때 연결돼 있지 않은 `RVL-CNT-01` 등록 정보를 `BluetoothRemoveDevice` 로 먼저 지웁니다. 예전에 실패한 기록이 남아 있으면 Windows가 그 유령과 다시 붙어 `Code 31`(드라이버 오류)을 반복하기 때문입니다. 인증에 실패한 장치도 그 자리에서 지우고, 재시도 전에 HID 서비스를 억지로 켜지 않습니다(구형 `RVL-CNT-01` 이 인증 없이 서비스를 올리는 경우가 있지만, 그렇게 남긴 기록이 다음 시도를 다시 유령과 붙게 만듭니다).
 - **대기 중 재연결** — 대기 루프에서는 `BluetoothSetServiceState` 를 반복 호출하지 않고 HID 핸들이 열리는지만 확인합니다. Windows 11의 `HidBth` 드라이버는 2.5초마다 서비스 상태를 건드리면 꼬이기 쉬운데, 페어링이 끝난 리모컨은 `A` 버튼을 누르면 Windows가 알아서 다시 붙여 줍니다. 서비스 활성화는 첫 실행과 페어링 직후에만 한 번 호출합니다.
 - **HID** — `HidD_GetHidGuid` + `SetupDiGetClassDevs` + `HidD_GetAttributes` 로 `VID 0x057E`, `PID 0x0306`(또는 `0x0330`)을 찾아 `CreateFile` 로 엽니다. Output Report `0x12`(`[0x12, 0x00, 0x31]` — 연속 보고, 리포트 `0x31`)와 LED `0x11`(`[0x11, 0x10]`)을 보낸 뒤, `ReadFile` 로 22바이트 `0x31` 리포트를 읽어 버튼 2바이트와 10비트 가속도계 X/Y/Z를 파싱합니다.
 - **마우스** — 가속도계 중립값(약 `512`) 기준 오프셋을 빼고, 데드밴드를 적용해 `SendInput`(`MOUSEEVENTF_MOVE` / `LEFTDOWN` / `RIGHTDOWN` / `WHEEL`)을 보냅니다. 가속도 값은 필터 없이 바로 쓰고, 버튼은 상태가 바뀔 때만 DOWN/UP을 쏘기 때문에 클릭·드래그가 정상 동작합니다. 갱신은 리포트가 오는 대로(약 100Hz)입니다.

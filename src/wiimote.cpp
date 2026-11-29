@@ -617,10 +617,14 @@ static BOOL CALLBACK AuthCallback(LPVOID pvParam, PBLUETOOTH_AUTHENTICATION_CALL
     (void)pvParam;
     if (!p) return TRUE;
 
-    // The Wiimote PIN is its own BD_ADDR in little endian order, which is exactly
-    // what BLUETOOTH_ADDRESS.rgBytes already holds (0 <-> last octet of the printed MAC).
-    // A 1+2 (temporary) connection uses the host radio's address as the PIN
-    // instead; the pairing flow puts that in g_authPin before it starts.
+    // The PIN bytes are the raw BD_ADDR in rgBytes order (0 <-> last octet of the
+    // printed MAC), which is the "reversed 6 bytes" both pairing modes expect.
+    // Red SYNC (bonding) pairing wants the host adapter's address; 1+2 (temporary)
+    // wants the remote's own address. PairFlow installs the address of the current
+    // attempt in g_authPin before the exchange starts and keeps it set for the whole
+    // flow, because a SYNC-paired remote can request the PIN on its own at any time.
+    // The remote's own address stays the fallback so a request that arrives with no
+    // attempt in flight is still answered with a valid PIN.
     BLUETOOTH_AUTHENTICATE_RESPONSE resp;
     ZeroMemory(&resp, sizeof(resp));
     resp.bthAddressRemote = p->deviceInfo.Address;
@@ -635,18 +639,17 @@ static BOOL CALLBACK AuthCallback(LPVOID pvParam, PBLUETOOTH_AUTHENTICATION_CALL
 }
 
 // One authentication attempt with an explicit 6-byte PIN. The callback must
-// already be registered (see PairFlow); the return value is the Bluetooth stack's
-// own answer: ERROR_SUCCESS means the exchange finished, WAIT_TIMEOUT and friends
-// mean nothing answered.
+// already be registered (see PairFlow). The PIN stays installed in g_authPin after
+// the call returns - the remote may ask for it again while the pairing records are
+// still being written - and PairFlow clears it when the whole flow ends. The return
+// value is the Bluetooth stack's own answer: ERROR_SUCCESS means the exchange
+// finished, WAIT_TIMEOUT and friends mean nothing answered.
 static DWORD AuthenticateWithPin(HANDLE radio, BLUETOOTH_DEVICE_INFO* di, const BYTE* pin)
 {
     for (int i = 0; i < 6; ++i) g_authPin[i] = pin[i];
     g_authPinValid = TRUE;
 
-    DWORD ret = BluetoothAuthenticateDeviceEx(NULL, radio, di, NULL, MITMProtectionNotRequired);
-
-    g_authPinValid = FALSE;
-    return ret;
+    return BluetoothAuthenticateDeviceEx(NULL, radio, di, NULL, MITMProtectionNotRequired);
 }
 
 // Poll until Windows reports the device as authenticated (the pairing records are
@@ -861,37 +864,49 @@ static BOOL PairFlow(BOOL inquiry)
     SetDeviceName(di.szName[0] ? di.szName : L"Nintendo RVL-CNT-01");
 
     if (!di.fAuthenticated) {
-        BYTE pin[6];
-        for (int i = 0; i < 6; ++i) pin[i] = di.Address.rgBytes[i];
+        BYTE remotePin[6];
+        for (int i = 0; i < 6; ++i) remotePin[i] = di.Address.rgBytes[i];
+
+        // Red SYNC pairing: the remote asks for the *host adapter* address as its PIN.
+        // 1+2 temporary pairing: it expects its own address instead.
+        BLUETOOTH_RADIO_INFO ri;
+        ZeroMemory(&ri, sizeof(ri));
+        ri.dwSize = sizeof(ri);
+        BOOL haveHostPin = (BluetoothGetRadioInfo(r.radio, &ri) == ERROR_SUCCESS);
+        BYTE hostPin[6];
+        if (haveHostPin)
+            for (int i = 0; i < 6; ++i) hostPin[i] = ri.address.rgBytes[i];
 
         // One registration covers both attempts and the poll windows between
-        // them, so a late callback still finds a radio to answer on.
+        // them, so a late callback still finds a radio to answer on. The PIN is
+        // installed before the first call and stays valid through the whole flow:
+        // with SYNC the remote issues its own PIN request, which may land outside
+        // the AuthenticateDeviceEx call.
         HBLUETOOTH_AUTHENTICATION_REGISTRATION reg = NULL;
         g_authRadio = r.radio;
+        const BYTE* firstPin = haveHostPin ? hostPin : remotePin;
+        for (int i = 0; i < 6; ++i) g_authPin[i] = firstPin[i];
+        g_authPinValid = TRUE;
 
         BOOL authed = FALSE;
         if (BluetoothRegisterForAuthenticationEx(&di, &reg, AuthCallback, NULL) == ERROR_SUCCESS) {
-            // 1) SYNC pairing: the PIN is the remote's own MAC, reversed.
-            Publish(WMS_PAIRING, L"PIN 인증 중... 리모컨 MAC 6바이트를 자동으로 보냅니다.");
-            DWORD ret = AuthenticateWithPin(r.radio, &di, pin);
+            DWORD ret = ERROR_INVALID_PARAMETER;
 
-            // ERROR_SUCCESS means the exchange completed; anything else means
-            // nothing answered, so do not sit in a long poll loop.
-            authed = IsAuthenticatedNow(r.radio, &di, ret == ERROR_SUCCESS ? 20 : 5);
+            // 1) SYNC pairing: the PIN is the host adapter's MAC, reversed.
+            if (haveHostPin) {
+                Publish(WMS_PAIRING, L"PIN 인증 중... PC 어댑터 MAC(SYNC용)으로 인증합니다.");
+                ret = AuthenticateWithPin(r.radio, &di, hostPin);
+
+                // ERROR_SUCCESS means the exchange completed; anything else means
+                // nothing answered, so do not sit in a long poll loop.
+                authed = IsAuthenticatedNow(r.radio, &di, ret == ERROR_SUCCESS ? 20 : 5);
+            }
 
             if (!authed) {
-                // 2) 1+2 temporary connection: the PIN is the host radio address.
-                BLUETOOTH_RADIO_INFO ri;
-                ZeroMemory(&ri, sizeof(ri));
-                ri.dwSize = sizeof(ri);
-                if (BluetoothGetRadioInfo(r.radio, &ri) == ERROR_SUCCESS) {
-                    BYTE radioPin[6];
-                    for (int i = 0; i < 6; ++i) radioPin[i] = ri.address.rgBytes[i];
-
-                    Publish(WMS_PAIRING, L"PIN 인증 재시도 중... 1+2 임시 연결용 라디오 MAC으로 시도합니다.");
-                    ret = AuthenticateWithPin(r.radio, &di, radioPin);
-                    authed = IsAuthenticatedNow(r.radio, &di, ret == ERROR_SUCCESS ? 20 : 5);
-                }
+                // 2) 1+2 temporary connection: the PIN is the remote's own MAC.
+                Publish(WMS_PAIRING, L"PIN 인증 재시도 중... 리모컨 MAC(1+2용)으로 시도합니다.");
+                ret = AuthenticateWithPin(r.radio, &di, remotePin);
+                authed = IsAuthenticatedNow(r.radio, &di, ret == ERROR_SUCCESS ? 20 : 5);
             }
         }
 
@@ -901,10 +916,19 @@ static BOOL PairFlow(BOOL inquiry)
 
         if (!authed) {
             // Leave no half-made record behind, otherwise the next attempt picks
-            // the ghost up again and Windows ends at Code 31.
+            // the ghost up again and Windows ends at Code 31. Old RVL-CNT-01 units
+            // can occasionally raise the HID service without a finished exchange,
+            // but forcing that here has no PIN answer to back it and only adds
+            // another ghost, so the record is dropped and the cause is reported.
             BluetoothRemoveDevice(&di.Address);
             CloseRadio(&r);
-            Publish(WMS_ERROR, L"PIN 인증에 실패했습니다. 리모컨의 SYNC 버튼(또는 1+2)을 다시 누르고 시도해 주세요.");
+            if (!haveHostPin) {
+                Publish(WMS_ERROR,
+                        L"PIN 인증 실패: PC 블루투스 어댑터 주소를 읽지 못해 SYNC용 PIN을 보내지 못했고, 리모컨 MAC(1+2용)도 거부됐습니다. 어댑터가 켜져 있는지 확인한 뒤 SYNC 버튼을 다시 눌러 주세요.");
+            } else {
+                Publish(WMS_ERROR,
+                        L"PIN 인증 실패: PC 어댑터 MAC(SYNC용)과 리모컨 MAC(1+2용)을 모두 리모컨이 거부했습니다. 배터리를 뺐다 끼우고 SYNC 버튼을 눌러 LED가 깜빡이는 동안 다시 시도해 주세요.");
+            }
             return FALSE;
         }
     }
