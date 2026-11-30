@@ -1,8 +1,8 @@
 # Wiimote AirMouse
 
-> Turn an old Wii Remote (no MotionPlus, no sensor bar) into an air mouse on Windows — a standalone `.exe` with automatic Bluetooth pairing, and a FreePIE script.
+> Turn an old Wii Remote (no MotionPlus, no sensor bar) into an air mouse on Windows — a standalone `.exe` with automatic Bluetooth pairing.
 >
-> 센서바도 MotionPlus도 없는 구형 Wii 리모컨을, 3축 가속도계만으로 윈도우에서 에어마우스처럼 쓰는 프로젝트입니다. 단독 실행 파일(`WiimoteAirMouse.exe`)과 [FreePIE 스크립트](docs/freepie-guide.md) 두 가지로 들어 있습니다.
+> 센서바도 MotionPlus도 없는 구형 Wii 리모컨을, 3축 가속도계만으로 윈도우에서 에어마우스처럼 쓰는 프로젝트입니다. 단독 실행 파일(`WiimoteAirMouse.exe`) 하나로 되어 있습니다.
 
 ## 제작 배경
 
@@ -12,7 +12,7 @@
 
 그래서 이번에는 순정 상태 그대로 케이스도, 버튼도, 기판도 손대지 않고 소프트웨어로만 안 되는 걸 되게 만드는 쪽으로 타협했습니다.
 
-덕분에 하드웨어 개조 없이 리모컨만 있으면 누구나 똑같이 따라 할 수 있는 스크립트가 됐습니다. 뜯어보고 싶은 마음은 아직도 남아 있지만, 제 호적의 안녕을 위해 마음 한 켠 보안폴더에 저장해놨습니다.
+덕분에 하드웨어 개조 없이 리모컨만 있으면 누구나 똑같이 따라 할 수 있는 앱이 됐습니다. 뜯어보고 싶은 마음은 아직도 남아 있지만, 제 호적의 안녕을 위해 마음 한 켠 보안폴더에 저장해놨습니다.
 
 ## 이게 뭔가요
 
@@ -23,20 +23,6 @@
 - MotionPlus(자이로) 확장이 없어도 됩니다. 순수 가속도계만 사용합니다.
 - `B` 버튼을 누르고 있는 동안만 커서가 움직입니다. 평소에는 손을 자유롭게 써도 커서가 흔들리지 않습니다.
 - `Home` 버튼으로 "지금 잡은 자세"를 기준점으로 잡을 수 있어, 팔 자세가 불편해지면 언제든 다시 영점을 잡으면 됩니다.
-
-## 두 가지 버전
-
-| | **WiimoteAirMouse.exe** (권장) | FreePIE 스크립트 |
-| --- | --- | --- |
-| 준비물 | `.exe` 파일 하나 | [FreePIE](https://github.com/AndersMalmgren/FreePIE/releases) 설치 + `wiimote_airmouse.py` |
-| 블루투스 페어링 | **앱이 자동으로** (HID 무인증 직결, 필요할 때만 PIN) | `devicepairingwizard` 등으로 직접 |
-| 화면 | 상태·감도 조절 GUI | 없음 (스크립트만) |
-| 감도 조절 | 실행 중 슬라이더로 즉시 | 스크립트 숫자 수정 후 재실행 |
-| 설명서 | 이 문서 | **[docs/freepie-guide.md](docs/freepie-guide.md)** |
-
----
-
-# WiimoteAirMouse.exe — 단독 실행 버전
 
 외부 런타임(.NET, Python, VC++ 재배포 패키지) 없이 **파일 하나로** 도는 Win32 C++ 앱입니다.
 가속도계 리포트 파싱, 블루투스 HID 서비스 직결(실패할 때만 raw PIN 인증), `SendInput` 마우스 주입을 모두 앱 안에서 처리합니다.
@@ -151,18 +137,6 @@ CI 정의는 [`ci/build.yml`](ci/build.yml) 에 있습니다. 이 파일을 `.gi
 - **마우스** — 가속도계 중립값(약 `512`) 기준 오프셋을 빼고, 데드밴드를 적용해 `SendInput`(`MOUSEEVENTF_MOVE` / `LEFTDOWN` / `RIGHTDOWN` / `WHEEL`)을 보냅니다. 가속도 값은 필터 없이 바로 쓰고, 버튼은 상태가 바뀔 때만 DOWN/UP을 쏘기 때문에 클릭·드래그가 정상 동작합니다. 갱신은 리포트가 오는 대로(약 100Hz)입니다.
 - **연속 스크롤** — 십자키 `위`/`아래`를 누르고 있는 동안 휠 델타를 시간으로 적산해(약 720 units/s ≈ 초당 6노치) 매 리포트마다 작게 나눠 보냅니다. 한 번에 한 노치씩 90ms 간격으로 보내 끊기던 것을 브라우저 스크롤 애니메이션에 맞춘 방식입니다.
 - **화면 정중앙 이동** — `1` 버튼을 누를 때 `GetCursorPos` → `MonitorFromPoint` → `GetMonitorInfo`로 커서가 있는 모니터의 작업 영역 중앙을 구해 `SetCursorPos`로 옮깁니다. (멀티모니터에서도 커서가 놓인 화면 중앙으로)
-
----
-
-# FreePIE 스크립트 버전
-
-`WiimoteAirMouse.exe` 없이, [FreePIE](https://github.com/AndersMalmgren/FreePIE/releases) 와 `wiimote_airmouse.py` 만으로 쓰는 방법은 별도 문서로 정리했습니다.
-
-- 준비물: Windows 10/11, FreePIE v1.12.759 이상, 오리지널 Wii 리모컨(`RVL-003` / `RVL-CNT-01`)
-- 블루투스 페어링: `devicepairingwizard` 마법사로 직접 (`Dolphin` / `WiinUPro` 우회 포함)
-- 감도 조절: 스크립트 안의 숫자 수정 — 데드밴드 `1.2`, 배율 `1.8`
-
-→ **[FreePIE 스크립트 가이드 (docs/freepie-guide.md)](docs/freepie-guide.md)**
 
 ## 라이선스
 
